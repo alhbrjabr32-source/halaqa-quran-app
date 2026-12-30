@@ -1,395 +1,651 @@
 import { api } from '../api.js';
 import { escapeHtml, formatDateAr, icons, openModal, showToast } from '../ui.js';
 
+const CHAT_QUEUE_KEY = 'sajill_chat_pending';
+
+function initials(name) {
+  const parts = String(name || '?').trim().split(/\s+/);
+  return parts.slice(0, 2).map((part) => part[0]).join('');
+}
+
+function formatTime(value) {
+  if (!value) return '';
+  const date = new Date(String(value).replace(' ', 'T'));
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' });
+}
+
+function dateKey(value) {
+  if (!value) return '';
+  return String(value).slice(0, 10);
+}
+
+function formatDay(value) {
+  const key = dateKey(value);
+  if (!key) return '';
+  const today = new Date();
+  const target = new Date(`${key}T12:00:00`);
+  if (key === today.toISOString().slice(0, 10)) return 'اليوم';
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  if (key === yesterday.toISOString().slice(0, 10)) return 'أمس';
+  return target.toLocaleDateString('ar-SA', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+function getPendingQueue() {
+  try {
+    return JSON.parse(localStorage.getItem(CHAT_QUEUE_KEY) || '[]');
+  } catch {
+    return [];
+  }
+}
+
+function setPendingQueue(queue) {
+  localStorage.setItem(CHAT_QUEUE_KEY, JSON.stringify(queue));
+}
+
 export async function renderMessagesView(container, ctx) {
   const { user, initialTab, updateBadges } = ctx;
-  let activeTab = initialTab || 'notifications';
+  let activeTab = initialTab || 'chats';
   let notificationCategory = 'all';
+  let conversations = [];
+  let contacts = [];
+  let notifications = [];
+  let messages = [];
+  let students = [];
+  let circles = [];
+  let preferences = {};
+  let selectedConversationId = null;
+  let chatSearch = '';
+  let messageSearch = '';
+  let replyTo = null;
+  let loadingChat = false;
+  let typingUsers = [];
+  let pollTimer = null;
 
-  async function loadAll() {
-    const [notifications, messages, contacts, students, preferences, circles] = await Promise.all([
-      api.get('/notifications'),
-      api.get('/messages'),
-      api.get('/contacts'),
-      api.get('/students'),
-      api.get('/notification-preferences'),
-      api.get('/circles'),
-    ]);
+  async function loadConversations() {
+    conversations = await api.get(`/conversations?q=${encodeURIComponent(chatSearch)}`);
+  }
 
-    const unreadN = notifications.filter((n) => !n.is_read).length;
-    const unreadM = messages.filter((m) => !m.is_read && m.recipient_id === user.id).length;
-    updateBadges(unreadN, unreadM);
+  async function loadChat(conversationId, markRead = true) {
+    if (!conversationId) {
+      messages = [];
+      typingUsers = [];
+      return;
+    }
+    selectedConversationId = conversationId;
+    loadingChat = true;
+    try {
+      const data = await api.get(`/conversations/${conversationId}/messages`);
+      messages = data.messages || [];
+      typingUsers = data.typing || [];
+      if (markRead) await api.post(`/conversations/${conversationId}/read`);
+    } finally {
+      loadingChat = false;
+    }
+  }
 
-    function openComposeModal(prefillRecipient = null, prefillSubject = '') {
-      openModal({
-        title: 'إرسال رسالة جديدة',
-        bodyHtml: `
-          <form id="msg-form">
+  async function flushPending() {
+    if (!navigator.onLine) return;
+    const queue = getPendingQueue();
+    if (!queue.length) return;
+    const remaining = [];
+    for (const item of queue) {
+      try {
+        await api.post(`/conversations/${item.conversationId}/messages`, {
+          body: item.body,
+          reply_to_id: item.replyToId || null,
+          client_id: item.clientId,
+        });
+      } catch {
+        remaining.push(item);
+      }
+    }
+    setPendingQueue(remaining);
+    if (queue.length !== remaining.length) {
+      showToast('تم إرسال الرسائل المعلقة');
+      await loadAll(false);
+    }
+  }
+
+  function openComposer() {
+    openModal({
+      title: 'محادثة جديدة',
+      bodyHtml: `
+        <form id="chat-create-form">
+          ${user.role === 'teacher' ? `
             <div class="form-group">
-              <label class="form-label">إلى</label>
-              <select class="form-control" name="recipient_id" required>
-                ${
-                  contacts.length
-                    ? contacts
-                        .map(
-                          (c) => `<option value="${c.id}" ${Number(prefillRecipient) === c.id ? 'selected' : ''}>${escapeHtml(c.name)} (${escapeHtml(c.email)})</option>`
-                        )
-                        .join('')
-                    : `<option value="">لا توجد جهات تواصل متاحة</option>`
-                }
+              <label class="form-label">نوع المحادثة</label>
+              <select class="form-control" name="conversation_type" id="conversation-type">
+                <option value="direct">محادثة خاصة</option>
+                <option value="group">محادثة جماعية للحلقة</option>
               </select>
             </div>
-            <div class="form-group">
-              <label class="form-label">متعلقة بالطالب (اختياري)</label>
-              <select class="form-control" name="student_id">
-                <option value="">عام</option>
-                ${students.map((s) => `<option value="${s.id}">${escapeHtml(s.full_name)}</option>`).join('')}
-              </select>
-            </div>
-            <div class="form-group">
-              <label class="form-label">العنوان</label>
-              <input class="form-control" name="subject" required value="${escapeHtml(prefillSubject)}" placeholder="مثال: متابعة مراجعة السورة" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">نص الرسالة</label>
-              <textarea class="form-control" name="body" required placeholder="اكتب رسالتك هنا..."></textarea>
-            </div>
-            <div class="modal-footer">
-              <button type="button" class="btn btn-secondary" id="ms-cancel">إلغاء</button>
-              <button type="submit" class="btn btn-primary" ${contacts.length ? '' : 'disabled'}>${icons.send} إرسال الرسالة</button>
-            </div>
-          </form>
-        `,
-        onMount: (root, close) => {
-          root.querySelector('#ms-cancel')?.addEventListener('click', close);
-          root.querySelector('#msg-form')?.addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const payload = Object.fromEntries(new FormData(e.target).entries());
-            try {
-              await api.post('/messages', payload);
-              showToast('تم إرسال الرسالة بنجاح');
-              close();
-              activeTab = 'messages';
-              loadAll();
-            } catch (err) {
-              showToast(err.message, 'error');
-            }
-          });
-        },
+          ` : ''}
+          <div class="form-group" id="chat-contact-group">
+            <label class="form-label">جهة الاتصال</label>
+            <select class="form-control" name="recipient_id" id="chat-recipient">
+              ${contacts.length
+                ? contacts.map((contact) =>
+                    `<option value="${contact.id}">${escapeHtml(contact.name)} — ${escapeHtml(contact.role === 'teacher' ? 'معلم' : contact.role === 'student' ? 'طالب' : 'ولي أمر')}</option>`
+                  ).join('')
+                : '<option value="">لا توجد جهات تواصل متاحة</option>'}
+            </select>
+          </div>
+          <div class="form-group" id="chat-circle-group" style="display:none;">
+            <label class="form-label">الحلقة</label>
+            <select class="form-control" name="circle_id">
+              ${circles.map((circle) => `<option value="${circle.id}">${escapeHtml(circle.name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="form-group" id="chat-group-title" style="display:none;">
+            <label class="form-label">اسم المحادثة</label>
+            <input class="form-control" name="title" placeholder="مثال: حلقة عمر بن الخطاب" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">متعلقة بالطالب (اختياري)</label>
+            <select class="form-control" name="student_id">
+              <option value="">عام</option>
+              ${students.map((student) => `<option value="${student.id}">${escapeHtml(student.full_name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" id="chat-create-cancel">إلغاء</button>
+            <button type="submit" class="btn btn-primary" ${contacts.length || user.role === 'teacher' ? '' : 'disabled'}>${icons.send} بدء المحادثة</button>
+          </div>
+        </form>
+      `,
+      onMount: (root, close) => {
+        root.querySelector('#chat-create-cancel')?.addEventListener('click', close);
+        const typeSelect = root.querySelector('#conversation-type');
+        if (typeSelect) {
+          const updateType = () => {
+            const group = typeSelect.value === 'group';
+            root.querySelector('#chat-contact-group').style.display = group ? 'none' : '';
+            root.querySelector('#chat-circle-group').style.display = group ? '' : 'none';
+            root.querySelector('#chat-group-title').style.display = group ? '' : 'none';
+          };
+          typeSelect.addEventListener('change', updateType);
+          updateType();
+        }
+        root.querySelector('#chat-create-form')?.addEventListener('submit', async (event) => {
+          event.preventEvent?.();
+          event.preventDefault();
+          const payload = Object.fromEntries(new FormData(event.target).entries());
+          try {
+            const conversation = await api.post('/conversations', {
+              type: payload.conversation_type || 'direct',
+              recipient_id: payload.recipient_id ? Number(payload.recipient_id) : null,
+              circle_id: payload.circle_id ? Number(payload.circle_id) : null,
+              title: payload.title,
+              student_id: payload.student_id ? Number(payload.student_id) : null,
+            });
+            close();
+            await loadAll(false);
+            selectedConversationId = conversation.id;
+            await loadChat(conversation.id);
+            render();
+          } catch (error) {
+            showToast(error.message, 'error');
+          }
+        });
+      },
+    });
+  }
+
+  function openNotificationSettings() {
+    const enabled = new Set(preferences.enabled_categories?.split(',') || []);
+    const settings = [
+      ['attendance', 'الحضور والانضباط'],
+      ['recitation', 'الحفظ والتسميع'],
+      ['review', 'المراجعة'],
+      ['exam', 'الاختبارات والنتائج'],
+      ['activity', 'الدروس والأنشطة'],
+      ['report', 'التقارير'],
+      ['plan', 'الخطط والتقدم'],
+      ['message', 'المحادثات والرسائل'],
+      ['admin', 'الإشعارات الإدارية'],
+    ];
+    openModal({
+      title: 'إعدادات الإشعارات',
+      bodyHtml: `
+        <form id="notification-settings-form">
+          ${settings.map(([key, label]) => `
+            <label class="form-group chat-setting-row">
+              <span class="form-label">${label}</span>
+              <input type="checkbox" name="enabled_categories" value="${key}" ${enabled.has(key) ? 'checked' : ''} />
+            </label>
+          `).join('')}
+          <div class="form-grid">
+            <div class="form-group"><label class="form-label">بداية الهدوء</label><input class="form-control" type="time" name="quiet_from" value="${escapeHtml(preferences.quiet_from || '22:00')}" /></div>
+            <div class="form-group"><label class="form-label">نهاية الهدوء</label><input class="form-control" type="time" name="quiet_to" value="${escapeHtml(preferences.quiet_to || '07:00')}" /></div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" id="notif-settings-cancel">إلغاء</button>
+            <button type="submit" class="btn btn-primary">${icons.check} حفظ الإعدادات</button>
+          </div>
+        </form>
+      `,
+      onMount: (root, close) => {
+        root.querySelector('#notif-settings-cancel')?.addEventListener('click', close);
+        root.querySelector('#notification-settings-form')?.addEventListener('submit', async (event) => {
+          event.preventDefault();
+          const form = new FormData(event.target);
+          try {
+            await api.put('/notification-preferences', {
+              enabled_categories: form.getAll('enabled_categories'),
+              quiet_from: form.get('quiet_from'),
+              quiet_to: form.get('quiet_to'),
+              mobile_enabled: preferences.mobile_enabled ?? 1,
+            });
+            showToast('تم حفظ إعدادات الإشعارات');
+            close();
+            await loadAll(false);
+          } catch (error) {
+            showToast(error.message, 'error');
+          }
+        });
+      },
+    });
+  }
+
+  async function sendMessage() {
+    const input = container.querySelector('#chat-text-input');
+    if (!input || !selectedConversationId) return;
+    const body = input.value.trim();
+    if (!body) return;
+    const clientId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const replyToId = replyTo?.id || null;
+    const replySnapshot = replyTo ? { ...replyTo } : null;
+    input.value = '';
+    replyTo = null;
+    render();
+
+    if (!navigator.onLine) {
+      const queue = getPendingQueue();
+      queue.push({ conversationId: selectedConversationId, body, replyToId, clientId });
+      setPendingQueue(queue);
+      messages.push({
+        id: `pending-${clientId}`,
+        conversation_id: selectedConversationId,
+        sender_id: user.id,
+        sender_name: user.name,
+        body,
+        reply_to_id: replyToId,
+        reply_id: replyToId,
+        reply_body: replySnapshot?.body || '',
+        reply_sender_name: replySnapshot?.sender_name || '',
+        created_at: new Date().toISOString(),
       });
+      render();
+      showToast('أنت غير متصل؛ ستُرسل الرسالة عند عودة الاتصال');
+      await loadAll(false);
+      return;
     }
 
-    const catLabel = {
-      attendance: { label: 'حضور', badge: 'badge-warning' },
-      recitation: { label: 'تسميع', badge: 'badge-emerald' },
-      review: { label: 'مراجعة', badge: 'badge-info' },
-      exam: { label: 'اختبار', badge: 'badge-gold' },
-      certificate: { label: 'شهادة', badge: 'badge-success' },
-      message: { label: 'رسالة', badge: 'badge-info' },
-      plan: { label: 'خطة', badge: 'badge-neutral' },
-      activity: { label: 'درس ونشاط', badge: 'badge-gold' },
-      report: { label: 'تقرير', badge: 'badge-success' },
-      admin: { label: 'إداري', badge: 'badge-neutral' },
-      general: { label: 'عام', badge: 'badge-neutral' },
-    };
+    try {
+      await api.post(`/conversations/${selectedConversationId}/messages`, {
+        body,
+        reply_to_id: replyToId,
+        client_id: clientId,
+      });
+      await loadChat(selectedConversationId);
+      await loadConversations();
+      render();
+    } catch {
+      const queue = getPendingQueue();
+      queue.push({ conversationId: selectedConversationId, body, replyToId, clientId });
+      setPendingQueue(queue);
+      messages.push({
+        id: `pending-${clientId}`,
+        conversation_id: selectedConversationId,
+        sender_id: user.id,
+        sender_name: user.name,
+        body,
+        reply_to_id: replyToId,
+        reply_id: replyToId,
+        reply_body: replySnapshot?.body || '',
+        reply_sender_name: replySnapshot?.sender_name || '',
+        created_at: new Date().toISOString(),
+      });
+      render();
+      showToast('تعذر الإرسال؛ ستُحاول إعادة إرسال الرسالة تلقائياً');
+    }
+  }
+
+  async function loadAll(refreshChat = true) {
+    const [notificationRows, conversationRows, contactRows, studentRows, preferenceRow, circleRows, messageRows] =
+      await Promise.all([
+        api.get('/notifications'),
+        api.get('/conversations'),
+        api.get('/contacts'),
+        api.get('/students'),
+        api.get('/notification-preferences'),
+        api.get('/circles'),
+        api.get('/messages'),
+      ]);
+    notifications = notificationRows;
+    conversations = conversationRows;
+    contacts = contactRows;
+    students = studentRows;
+    preferences = preferenceRow;
+    circles = circleRows;
+    messages = messageRows;
+    const unreadNotifications = notifications.filter((item) => !item.is_read).length;
+    const unreadMessages = conversations.reduce((sum, item) => sum + Number(item.unread_count || 0), 0);
+    updateBadges(unreadNotifications, unreadMessages);
+    if (refreshChat && selectedConversationId) await loadChat(selectedConversationId);
+  }
+
+  function messageStatus(message) {
+    if (message.sender_id !== user.id) return '';
+    if (message.read_at) return '✓✓';
+    if (message.delivered_at) return '✓✓';
+    return '✓';
+  }
+
+  function render() {
+    const selected = conversations.find((item) => item.id === selectedConversationId);
+    const unreadNotifications = notifications.filter((item) => !item.is_read).length;
 
     container.innerHTML = `
-      <div class="section-header">
+      <div class="section-header chat-section-header">
         <div>
-          <h2 class="section-title">الإشعارات والتواصل</h2>
-          <p class="section-desc">تنبيهات الحضور والتسميع والاختبارات ورسائل المعلم وولي الأمر</p>
+          <h2 class="section-title">المحادثات والإشعارات</h2>
+          <p class="section-desc">تواصل نصي آمن ومنظم بين أفراد الحلقة</p>
         </div>
-        <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          ${
-            activeTab === 'notifications' && unreadN > 0
-              ? `<button type="button" class="btn btn-secondary btn-sm" id="read-all-notifs">تحديد الكل كمقروء</button>`
-              : ''
-          }
+        <div class="chat-header-actions">
           ${activeTab === 'notifications' ? `<button type="button" class="btn btn-secondary btn-sm" id="notification-settings-btn">${icons.bell} إعدادات الإشعارات</button>` : ''}
-          ${activeTab === 'notifications' && user.role === 'teacher' ? `<button type="button" class="btn btn-primary btn-sm" id="send-notification-btn">${icons.send} إنشاء إشعار</button>` : ''}
-          <button type="button" class="btn btn-primary btn-sm" id="compose-msg-btn">${icons.send} رسالة جديدة</button>
+          ${activeTab === 'chats' ? `<button type="button" class="btn btn-primary btn-sm" id="new-chat-btn">${icons.plus} محادثة جديدة</button>` : ''}
         </div>
       </div>
 
       <div class="view-tabs">
-        <button type="button" class="view-tab ${activeTab === 'notifications' ? 'active' : ''}" data-msg-tab="notifications">
-          الإشعارات ${unreadN > 0 ? `(${unreadN})` : ''}
+        <button type="button" class="view-tab ${activeTab === 'chats' ? 'active' : ''}" data-main-tab="chats">
+          المحادثات ${conversations.reduce((sum, item) => sum + Number(item.unread_count || 0), 0) ? `(${conversations.reduce((sum, item) => sum + Number(item.unread_count || 0), 0)})` : ''}
         </button>
-        <button type="button" class="view-tab ${activeTab === 'messages' ? 'active' : ''}" data-msg-tab="messages">
-          الرسائل ${unreadM > 0 ? `(${unreadM})` : ''}
+        <button type="button" class="view-tab ${activeTab === 'notifications' ? 'active' : ''}" data-main-tab="notifications">
+          الإشعارات ${unreadNotifications ? `(${unreadNotifications})` : ''}
         </button>
       </div>
 
-      ${
-        activeTab === 'notifications'
-          ? `
-          <div class="card">
-            <div style="display:flex; gap:6px; flex-wrap:wrap; padding:10px 12px 4px;">
-              ${[
-                ['all', 'الكل'],
-                ['attendance', 'الحضور'],
-                ['recitation', 'الحفظ والتسميع'],
-                ['review', 'المراجعة'],
-                ['exam', 'الاختبارات'],
-                ['activity', 'الدروس والأنشطة'],
-                ['plan', 'الخطط'],
-                ['report', 'التقارير'],
-                ['admin', 'الإدارية'],
-              ].map(([value, label]) => `<button type="button" class="btn ${notificationCategory === value ? 'btn-primary' : 'btn-secondary'} btn-sm" data-notification-category="${value}">${label}</button>`).join('')}
-            </div>
-            ${
-              notifications.filter((n) => notificationCategory === 'all' || n.category === notificationCategory).length
-                ? `<div class="item-list">
-                  ${notifications
-                    .filter((n) => notificationCategory === 'all' || n.category === notificationCategory)
-                    .map((n) => {
-                      const cat = catLabel[n.category] || catLabel.general;
-                      return `
-                      <div class="list-row ${n.is_read ? '' : 'unread-row'}" style="padding:14px 12px; border-radius:var(--radius-sm); margin-bottom:6px; border-bottom:1px solid var(--border-subtle);">
-                        <div style="flex:1;">
-                          <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px; flex-wrap:wrap;">
-                            <span class="badge ${cat.badge}">${cat.label}</span>
-                            <strong style="color:var(--emerald-900);">${escapeHtml(n.title)}</strong>
-                            ${n.is_read ? '' : `<span class="badge badge-danger" style="font-size:0.68rem;">جديد</span>`}
-                          </div>
-                          <div style="font-size:0.88rem; color:var(--ink-secondary);">${escapeHtml(n.body)}</div>
-                          <div style="font-size:0.75rem; color:var(--ink-muted); margin-top:4px;">${formatDateAr(n.created_at)}</div>
-                        </div>
-                        ${
-                          !n.is_read
-                            ? `<button type="button" class="btn btn-ghost btn-sm" data-read-notif="${n.id}">تمت القراءة</button>`
-                            : ''
-                        }
-                      </div>`;
-                    })
-                    .join('')}
-                </div>`
-                : `<div class="empty-state">لا توجد إشعارات حاليًا.</div>`
-            }
-          </div>
-        `
-          : `
-          <div style="display:flex; flex-direction:column; gap:12px;">
-            ${
-              messages.length
-                ? messages
-                    .map((m) => {
-                      const isIncoming = m.recipient_id === user.id;
-                      const otherId = isIncoming ? m.sender_id : m.recipient_id;
-                      const otherName = isIncoming ? m.sender_name : m.recipient_name;
-                      return `
-                      <div class="card ${isIncoming && !m.is_read ? 'unread-row' : ''}">
-                        <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px; margin-bottom:8px;">
-                          <div>
-                            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                              <span class="badge ${isIncoming ? 'badge-info' : 'badge-emerald'}">${isIncoming ? 'واردة' : 'صادرة'}</span>
-                              <strong>${escapeHtml(m.subject)}</strong>
-                              ${isIncoming && !m.is_read ? `<span class="badge badge-danger">غير مقروءة</span>` : ''}
-                            </div>
-                            <div style="font-size:0.82rem; color:var(--ink-muted); margin-top:3px;">
-                              ${isIncoming ? 'من' : 'إلى'}: <strong>${escapeHtml(otherName)}</strong>
-                              ${m.student_name ? ` • الطالب: ${escapeHtml(m.student_name)}` : ''}
-                              • ${formatDateAr(m.created_at)}
-                            </div>
-                          </div>
-                          <div style="display:flex; gap:6px;">
-                            ${
-                              isIncoming && !m.is_read
-                                ? `<button type="button" class="btn btn-secondary btn-sm" data-read-msg="${m.id}">تحديد كمقروءة</button>`
-                                : ''
-                            }
-                            <button type="button" class="btn btn-ghost btn-sm" data-reply-id="${otherId}" data-reply-subject="رد: ${escapeHtml(m.subject)}">رد</button>
-                          </div>
-                        </div>
-                        <p style="font-size:0.92rem; color:var(--ink-primary); line-height:1.75;">${escapeHtml(m.body)}</p>
-                      </div>`;
-                    })
-                    .join('')
-                : `<div class="card empty-state"><h4>لا توجد رسائل بعد</h4><p>تواصل مباشرة مع المعلم أو ولي الأمر من خلال زر "رسالة جديدة".</p></div>`
-            }
-          </div>
-        `
-      }
+      ${activeTab === 'notifications' ? renderNotifications() : renderChats(selected)}
     `;
 
-    container.querySelectorAll('[data-msg-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        activeTab = btn.dataset.msgTab;
-        loadAll();
+    bind();
+  }
+
+  function renderNotifications() {
+    const catLabel = {
+      attendance: ['حضور', 'badge-warning'],
+      recitation: ['تسميع', 'badge-emerald'],
+      review: ['مراجعة', 'badge-info'],
+      exam: ['اختبار', 'badge-gold'],
+      certificate: ['شهادة', 'badge-success'],
+      message: ['محادثة', 'badge-info'],
+      plan: ['خطة', 'badge-neutral'],
+      activity: ['درس ونشاط', 'badge-gold'],
+      report: ['تقرير', 'badge-success'],
+      admin: ['إداري', 'badge-neutral'],
+      general: ['عام', 'badge-neutral'],
+    };
+    const filtered = notifications.filter((item) => notificationCategory === 'all' || item.category === notificationCategory);
+    return `
+      <div class="card notification-center">
+        <div class="notification-filter-row">
+          ${[['all','الكل'],['attendance','الحضور'],['recitation','الحفظ'],['review','المراجعة'],['exam','الاختبارات'],['activity','الأنشطة'],['message','المحادثات'],['report','التقارير']].map(([value,label]) =>
+            `<button type="button" class="btn ${notificationCategory === value ? 'btn-primary' : 'btn-secondary'} btn-sm" data-notification-category="${value}">${label}</button>`
+          ).join('')}
+          ${notifications.some((item) => !item.is_read) ? '<button type="button" class="btn btn-ghost btn-sm" id="read-all-notifs">تحديد الكل كمقروء</button>' : ''}
+        </div>
+        ${filtered.length ? filtered.map((item) => {
+          const [label, badge] = catLabel[item.category] || catLabel.general;
+          return `
+            <div class="notification-row ${item.is_read ? '' : 'unread-row'}" data-notification-id="${item.id}">
+              <div class="notification-row-main">
+                <span class="badge ${badge}">${label}</span>
+                <strong>${escapeHtml(item.title)}</strong>
+                <p>${escapeHtml(item.body)}</p>
+                <time>${escapeHtml(formatDateAr(item.created_at))}</time>
+              </div>
+              ${item.is_read ? '' : `<button type="button" class="btn btn-ghost btn-sm" data-read-notification="${item.id}">تمت القراءة</button>`}
+            </div>
+          `;
+        }).join('') : '<div class="empty-state"><h4>لا توجد إشعارات</h4></div>'}
+      </div>
+    `;
+  }
+
+  function renderChats(selected) {
+    const filteredConversations = conversations.filter((conversation) =>
+      !chatSearch || `${conversation.title || ''} ${conversation.last_message || ''}`.toLowerCase().includes(chatSearch.toLowerCase())
+    );
+    const visibleMessages = messageSearch
+      ? messages.filter((message) => message.body.toLowerCase().includes(messageSearch.toLowerCase()))
+      : messages;
+
+    let lastDay = '';
+    const messageMarkup = visibleMessages.map((message) => {
+      const day = dateKey(message.created_at);
+      const dayMarker = day !== lastDay
+        ? `<div class="chat-day-divider"><span>${formatDay(message.created_at)}</span></div>`
+        : '';
+      lastDay = day;
+      const outgoing = message.sender_id === user.id;
+      const reply = message.reply_id
+        ? `<div class="chat-reply-preview"><strong>${escapeHtml(message.reply_sender_name || '')}</strong><span>${escapeHtml(message.reply_body || '')}</span></div>`
+        : '';
+      return `
+        ${dayMarker}
+        <div class="chat-message-row ${outgoing ? 'outgoing' : 'incoming'}">
+          <div class="chat-bubble">
+            ${!outgoing && selected?.type === 'group' ? `<strong class="chat-sender-name">${escapeHtml(message.sender_name)}</strong>` : ''}
+            ${reply}
+            <div class="chat-message-text">${escapeHtml(message.body)}</div>
+            <div class="chat-message-meta">
+              <time>${formatTime(message.created_at)}</time>
+              ${outgoing ? `<span class="chat-status ${message.read_at ? 'read' : ''}" title="${message.read_at ? 'تمت القراءة' : message.delivered_at ? 'تم الاستلام' : 'تم الإرسال'}">${messageStatus(message)}</span>` : ''}
+              <button type="button" class="chat-reply-button" data-reply-message="${message.id}" title="رد">↩</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    return `
+      <div class="chat-shell">
+        <aside class="chat-sidebar">
+          <div class="chat-search">
+            ${icons.search || icons.message}
+            <input type="search" id="chat-search-input" value="${escapeHtml(chatSearch)}" placeholder="ابحث عن محادثة أو رسالة..." />
+          </div>
+          <div class="chat-list">
+            ${filteredConversations.length ? filteredConversations.map((conversation) => `
+              <button type="button" class="chat-conversation ${conversation.id === selectedConversationId ? 'active' : ''}" data-conversation-id="${conversation.id}">
+                <div class="chat-avatar">${escapeHtml(initials(conversation.title))}</div>
+                <div class="chat-conversation-copy">
+                  <div class="chat-conversation-top">
+                    <strong>${escapeHtml(conversation.title || 'محادثة خاصة')}</strong>
+                    ${conversation.last_message_at ? `<time>${formatTime(conversation.last_message_at)}</time>` : ''}
+                  </div>
+                  <div class="chat-conversation-bottom">
+                    <span>${escapeHtml(conversation.last_message || 'ابدأ المحادثة')}</span>
+                    ${Number(conversation.unread_count) ? `<b>${conversation.unread_count}</b>` : ''}
+                  </div>
+                </div>
+                ${conversation.is_pinned ? '<span class="chat-pin" title="محادثة مثبتة">📌</span>' : ''}
+                ${conversation.is_muted ? '<span class="chat-muted" title="الإشعارات مكتومة">🔕</span>' : ''}
+              </button>
+            `).join('') : '<div class="empty-state chat-empty"><h4>لا توجد محادثات</h4><p>ابدأ محادثة جديدة من الزر أعلاه.</p></div>'}
+          </div>
+        </aside>
+
+        <section class="chat-panel">
+          ${selected ? `
+            <header class="chat-panel-header">
+              <div class="chat-avatar small">${escapeHtml(initials(selected.title))}</div>
+              <div class="chat-panel-person">
+                <strong>${escapeHtml(selected.title || 'محادثة خاصة')}</strong>
+                <span>${selected.type === 'group' ? 'محادثة جماعية للحلقة' : typingUsers.length ? `${escapeHtml(typingUsers.map((person) => person.name).join('، '))} يكتب الآن…` : 'متصل في سجل المحادثات'}</span>
+              </div>
+              <label class="chat-message-search">${icons.search || icons.message}<input type="search" id="message-search-input" value="${escapeHtml(messageSearch)}" placeholder="بحث في المحادثة" /></label>
+              <button type="button" class="icon-btn" id="mute-chat-btn" title="${selected.is_muted ? 'إلغاء كتم المحادثة' : 'كتم المحادثة'}">${selected.is_muted ? '🔕' : '🔔'}</button>
+              <button type="button" class="icon-btn" id="pin-chat-btn" title="${selected.is_pinned ? 'إلغاء التثبيت' : 'تثبيت المحادثة'}">📌</button>
+            </header>
+            <div class="chat-messages" id="chat-messages">
+              ${loadingChat ? '<div class="chat-loading">جارِ تحميل المحادثة…</div>' : messageMarkup || '<div class="empty-state chat-empty"><h4>لا توجد رسائل بعد</h4><p>اكتب أول رسالة لبدء المحادثة.</p></div>'}
+            </div>
+            ${replyTo ? `<div class="chat-reply-bar"><div><strong>رد على ${escapeHtml(replyTo.sender_name || 'الرسالة')}</strong><span>${escapeHtml(replyTo.body)}</span></div><button type="button" id="cancel-reply">×</button></div>` : ''}
+            <div class="chat-compose">
+              <button type="button" class="chat-emoji-btn" id="chat-emoji-btn" title="رموز تعبيرية">😊</button>
+              <textarea id="chat-text-input" rows="1" maxlength="5000" dir="rtl" placeholder="اكتب رسالة..."></textarea>
+              <button type="button" class="chat-send-btn" id="chat-send-btn" title="إرسال">${icons.send}</button>
+            </div>
+          ` : `
+            <div class="chat-placeholder">
+              <div class="chat-placeholder-icon">${icons.message}</div>
+              <h3>اختر محادثة</h3>
+              <p>أو أنشئ محادثة جديدة للتواصل مع المعلمين وأولياء الأمور والطلاب المصرح لهم.</p>
+            </div>
+          `}
+        </section>
+      </div>
+    `;
+  }
+
+  function bind() {
+    container.querySelectorAll('[data-main-tab]').forEach((button) => {
+      button.addEventListener('click', () => {
+        activeTab = button.dataset.mainTab;
+        render();
       });
     });
-
-    container.querySelectorAll('[data-notification-category]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        notificationCategory = btn.dataset.notificationCategory;
-        loadAll();
-      });
-    });
-
-    container.querySelector('#notification-settings-btn')?.addEventListener('click', () => {
-      const enabled = new Set(preferences.enabled_categories?.split(',') || []);
-      const settings = [
-        ['attendance', 'الحضور والانضباط'],
-        ['recitation', 'الحفظ والتسميع'],
-        ['review', 'المراجعة'],
-        ['exam', 'الاختبارات والنتائج'],
-        ['activity', 'الدروس والأنشطة'],
-        ['report', 'التقارير'],
-        ['plan', 'الخطط والتقدم'],
-        ['admin', 'الإشعارات الإدارية'],
-      ];
-      openModal({
-        title: 'إعدادات الإشعارات',
-        bodyHtml: `
-          <form id="notification-settings-form">
-            ${settings.map(([key, label]) => `
-              <label class="form-group" style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
-                <span class="form-label" style="margin:0;">${label}</span>
-                <input type="checkbox" name="enabled_categories" value="${key}" ${enabled.has(key) ? 'checked' : ''} />
-              </label>
-            `).join('')}
-            <div class="form-grid">
-              <div class="form-group"><label class="form-label">بداية الهدوء</label><input class="form-control" type="time" name="quiet_from" value="${escapeHtml(preferences.quiet_from || '22:00')}" /></div>
-              <div class="form-group"><label class="form-label">نهاية الهدوء</label><input class="form-control" type="time" name="quiet_to" value="${escapeHtml(preferences.quiet_to || '07:00')}" /></div>
-            </div>
-            <label class="form-group" style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
-              <span class="form-label" style="margin:0;">إشعارات الهاتف</span>
-              <input type="checkbox" name="mobile_enabled" ${Number(preferences.mobile_enabled) ? 'checked' : ''} />
-            </label>
-            <div class="modal-footer">
-              <button type="button" class="btn btn-secondary" id="notif-settings-cancel">إلغاء</button>
-              <button type="submit" class="btn btn-primary">${icons.check} حفظ الإعدادات</button>
-            </div>
-          </form>
-        `,
-        onMount: (root, close) => {
-          root.querySelector('#notif-settings-cancel')?.addEventListener('click', close);
-          root.querySelector('#notification-settings-form')?.addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const fd = new FormData(e.target);
-            const payload = {
-              enabled_categories: fd.getAll('enabled_categories'),
-              quiet_from: fd.get('quiet_from'),
-              quiet_to: fd.get('quiet_to'),
-              mobile_enabled: fd.has('mobile_enabled'),
-            };
-            try {
-              await api.put('/notification-preferences', payload);
-              if (payload.mobile_enabled && 'Notification' in window && Notification.permission === 'default') {
-                Notification.requestPermission().catch?.(() => {});
-              }
-              showToast('تم حفظ إعدادات الإشعارات');
-              close();
-              loadAll();
-            } catch (err) {
-              showToast(err.message, 'error');
-            }
-          });
-        },
-      });
-    });
-
-    container.querySelector('#send-notification-btn')?.addEventListener('click', () => {
-      openModal({
-        title: 'إنشاء وإرسال إشعار',
-        size: 'lg',
-        bodyHtml: `
-          <form id="send-notification-form">
-            <div class="form-grid">
-              <div class="form-group">
-                <label class="form-label">المستلمون</label>
-                <select class="form-control" name="audience" id="notif-audience" required>
-                  <option value="student">طالب محدد</option>
-                  <option value="parent">ولي أمر طالب محدد</option>
-                  <option value="circle_students">جميع طلاب حلقة</option>
-                  <option value="circle_parents">جميع أولياء أمور حلقة</option>
-                  <option value="general">إعلان عام</option>
-                </select>
-              </div>
-              <div class="form-group">
-                <label class="form-label">نوع الإشعار</label>
-                <select class="form-control" name="category">
-                  <option value="attendance">الحضور والانضباط</option>
-                  <option value="recitation">الحفظ والتسميع</option>
-                  <option value="review">المراجعة</option>
-                  <option value="exam">الاختبارات والنتائج</option>
-                  <option value="activity">الدروس والأنشطة</option>
-                  <option value="report">التقارير</option>
-                  <option value="admin">إداري</option>
-                </select>
-              </div>
-              <div class="form-group full" id="notif-student-group">
-                <label class="form-label">الطالب</label>
-                <select class="form-control" name="student_id">
-                  ${students.map((s) => `<option value="${s.id}">${escapeHtml(s.full_name)}</option>`).join('')}
-                </select>
-              </div>
-              <div class="form-group full" id="notif-circle-group" style="display:none;">
-                <label class="form-label">الحلقة</label>
-                <select class="form-control" name="circle_id">
-                  ${circles.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('')}
-                </select>
-              </div>
-              <div class="form-group full"><label class="form-label">عنوان الإشعار</label><input class="form-control" name="title" required placeholder="مثال: تذكير بموعد الاختبار" /></div>
-              <div class="form-group full"><label class="form-label">نص الإشعار</label><textarea class="form-control" name="body" rows="4" required placeholder="اكتب تفاصيل الإشعار..."></textarea></div>
-              <div class="form-group full"><label class="form-label">جدولة الإرسال (اختياري)</label><input class="form-control" type="datetime-local" name="send_at" /></div>
-            </div>
-            <div class="modal-footer">
-              <button type="button" class="btn btn-secondary" id="send-notif-cancel">إلغاء</button>
-              <button type="submit" class="btn btn-primary">${icons.send} إرسال الإشعار</button>
-            </div>
-          </form>
-        `,
-        onMount: (root, close) => {
-          const audience = root.querySelector('#notif-audience');
-          const studentGroup = root.querySelector('#notif-student-group');
-          const circleGroup = root.querySelector('#notif-circle-group');
-          const updateAudience = () => {
-            const value = audience.value;
-            studentGroup.style.display = value === 'student' || value === 'parent' ? '' : 'none';
-            circleGroup.style.display = value === 'circle_students' || value === 'circle_parents' ? '' : 'none';
-          };
-          audience.addEventListener('change', updateAudience);
-          updateAudience();
-          root.querySelector('#send-notif-cancel')?.addEventListener('click', close);
-          root.querySelector('#send-notification-form')?.addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const payload = Object.fromEntries(new FormData(e.target).entries());
-            try {
-              const result = await api.post('/notifications/send', payload);
-              showToast(result.scheduled ? 'تم جدولة الإشعار بنجاح' : `تم إرسال الإشعار إلى ${result.recipients} مستلم`);
-              close();
-              loadAll();
-            } catch (err) {
-              showToast(err.message, 'error');
-            }
-          });
-        },
-      });
-    });
-
-    container.querySelector('#compose-msg-btn')?.addEventListener('click', () => openComposeModal());
+    container.querySelector('#new-chat-btn')?.addEventListener('click', openComposer);
+    container.querySelector('#notification-settings-btn')?.addEventListener('click', openNotificationSettings);
     container.querySelector('#read-all-notifs')?.addEventListener('click', async () => {
       await api.post('/notifications/read-all');
-      showToast('تم تحديد جميع الإشعارات كمقروءة');
-      loadAll();
+      await loadAll(false);
+      render();
     });
-    container.querySelectorAll('[data-read-notif]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        await api.post(`/notifications/${btn.dataset.readNotif}/read`);
-        loadAll();
+    container.querySelectorAll('[data-read-notification]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        await api.post(`/notifications/${button.dataset.readNotification}/read`);
+        await loadAll(false);
+        render();
       });
     });
-    container.querySelectorAll('[data-read-msg]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        await api.post(`/messages/${btn.dataset.readMsg}/read`);
-        loadAll();
+    container.querySelectorAll('[data-notification-category]').forEach((button) => {
+      button.addEventListener('click', () => {
+        notificationCategory = button.dataset.notificationCategory;
+        render();
       });
     });
-    container.querySelectorAll('[data-reply-id]').forEach((btn) => {
-      btn.addEventListener('click', () => openComposeModal(btn.dataset.replyId, btn.dataset.replySubject));
+
+    container.querySelector('#chat-search-input')?.addEventListener('input', (event) => {
+      chatSearch = event.target.value;
+      render();
+      container.querySelector('#chat-search-input')?.focus();
+    });
+    container.querySelector('#message-search-input')?.addEventListener('input', (event) => {
+      messageSearch = event.target.value;
+      render();
+      container.querySelector('#message-search-input')?.focus();
+    });
+    container.querySelectorAll('[data-conversation-id]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        selectedConversationId = Number(button.dataset.conversationId);
+        replyTo = null;
+        await loadChat(selectedConversationId);
+        render();
+        requestAnimationFrame(() => {
+          const thread = container.querySelector('#chat-messages');
+          if (thread) thread.scrollTop = thread.scrollHeight;
+        });
+      });
+    });
+    container.querySelectorAll('[data-reply-message]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const messageId = Number(button.dataset.replyMessage);
+        replyTo = messages.find((message) => message.id === messageId) || null;
+        render();
+        container.querySelector('#chat-text-input')?.focus();
+      });
+    });
+    container.querySelector('#cancel-reply')?.addEventListener('click', () => {
+      replyTo = null;
+      render();
+    });
+    container.querySelector('#chat-send-btn')?.addEventListener('click', sendMessage);
+    const textInput = container.querySelector('#chat-text-input');
+    textInput?.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        sendMessage();
+      }
+    });
+    textInput?.addEventListener('input', () => {
+      if (!selectedConversationId) return;
+      api.post(`/conversations/${selectedConversationId}/typing`).catch(() => {});
+    });
+    container.querySelector('#chat-emoji-btn')?.addEventListener('click', () => {
+      if (textInput) {
+        textInput.value += ' 😊';
+        textInput.focus();
+      }
+    });
+    container.querySelector('#mute-chat-btn')?.addEventListener('click', async () => {
+      const selected = conversations.find((item) => item.id === selectedConversationId);
+      if (!selected) return;
+      await api.put(`/conversations/${selectedConversationId}/preferences`, { muted: !selected.is_muted });
+      await loadAll(false);
+      render();
+    });
+    container.querySelector('#pin-chat-btn')?.addEventListener('click', async () => {
+      const selected = conversations.find((item) => item.id === selectedConversationId);
+      if (!selected) return;
+      await api.put(`/conversations/${selectedConversationId}/preferences`, { pinned: !selected.is_pinned });
+      await loadAll(false);
+      render();
     });
   }
 
-  await loadAll();
+  await loadAll(false);
+  if (activeTab === 'chats' && conversations.length && !selectedConversationId) {
+    selectedConversationId = conversations[0].id;
+  }
+  if (selectedConversationId) await loadChat(selectedConversationId);
+  render();
+  requestAnimationFrame(() => {
+    const thread = container.querySelector('#chat-messages');
+    if (thread) thread.scrollTop = thread.scrollHeight;
+  });
+
+  await flushPending();
+  window.addEventListener('online', flushPending, { once: true });
+  pollTimer = window.setInterval(async () => {
+    if (!container.isConnected) {
+      window.clearInterval(pollTimer);
+      return;
+    }
+    try {
+      const draft = container.querySelector('#chat-text-input')?.value || '';
+      const scrollTop = container.querySelector('#chat-messages')?.scrollTop;
+      await loadAll(true);
+      render();
+      const draftInput = container.querySelector('#chat-text-input');
+      if (draftInput) draftInput.value = draft;
+      const threadAfterRender = container.querySelector('#chat-messages');
+      if (threadAfterRender && scrollTop !== undefined) threadAfterRender.scrollTop = scrollTop;
+      if (activeTab === 'chats') {
+        if (!draft) {
+          requestAnimationFrame(() => {
+            const thread = container.querySelector('#chat-messages');
+            if (thread) thread.scrollTop = thread.scrollHeight;
+          });
+        }
+      }
+    } catch {
+      // Keep the current view usable when the connection drops.
+    }
+  }, 4000);
 }
