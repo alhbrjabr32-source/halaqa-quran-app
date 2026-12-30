@@ -7,6 +7,7 @@ import { renderStudentsView } from './views/students.js';
 import { renderAttendanceView } from './views/attendance.js';
 import { renderRecitationView } from './views/recitation.js';
 import { renderPlansView } from './views/plans.js';
+import { renderActivitiesView } from './views/activities.js';
 import { renderExamsView } from './views/exams.js';
 import { renderReportsView } from './views/reports.js';
 import { renderMonthlyView } from './views/monthly.js';
@@ -25,6 +26,7 @@ const NAV_ITEMS = [
   { id: 'recitation', label: 'التسميع والحفظ', icon: 'bookOpen', section: 'المتابعة اليومية' },
   { id: 'attendance', label: 'الحضور والغياب', icon: 'checkSquare', section: 'المتابعة اليومية' },
   { id: 'plans', label: 'خطط الحفظ', icon: 'target', section: 'التنظيم الأكاديمي' },
+  { id: 'activities', label: 'خطط الدروس والأنشطة', icon: 'layers', section: 'التنظيم الأكاديمي', role: 'teacher' },
   { id: 'exams', label: 'الاختبارات', icon: 'clipboard', section: 'التنظيم الأكاديمي' },
   { id: 'circles', label: 'الحلقات', icon: 'layers', section: 'التنظيم الأكاديمي' },
   { id: 'students', label: 'الطلاب', icon: 'users', section: 'التنظيم الأكاديمي' },
@@ -242,6 +244,9 @@ async function navigate(route, extra = {}) {
         break;
       case 'plans':
         await renderPlansView(viewRoot, ctx);
+        break;
+      case 'activities':
+        await renderActivitiesView(viewRoot);
         break;
       case 'exams':
         await renderExamsView(viewRoot, ctx);

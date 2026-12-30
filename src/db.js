@@ -200,7 +200,28 @@ function initSchema() {
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS schedule_plans (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL CHECK(kind IN ('lesson', 'activity')),
+      circle_id INTEGER,
+      title TEXT NOT NULL,
+      date TEXT NOT NULL,
+      place TEXT NOT NULL DEFAULT '',
+      target_count INTEGER,
+      participants_count INTEGER,
+      status TEXT NOT NULL CHECK(status IN ('planned', 'done', 'postponed', 'cancelled')) DEFAULT 'planned',
+      notes TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (circle_id) REFERENCES circles(id) ON DELETE CASCADE
+    );
   `);
+
+  // أعمدة أضيفت لاحقاً: قواعد البيانات القائمة تحتفظ بسجلاتها كما هي.
+  const columns = db.prepare(`PRAGMA table_info(exam_results)`).all().map((c) => c.name);
+  ['hifz', 'tilawah', 'ahkam', 'discipline']
+    .filter((name) => !columns.includes(name))
+    .forEach((name) => db.exec(`ALTER TABLE exam_results ADD COLUMN ${name} REAL`));
 }
 
 function createNotification(userId, title, body, category = 'general') {
