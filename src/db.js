@@ -167,6 +167,15 @@ function initSchema() {
       FOREIGN KEY (issued_by) REFERENCES users(id) ON DELETE SET NULL
     );
 
+    CREATE TABLE IF NOT EXISTS monthly_reports (
+      circle_id INTEGER NOT NULL,
+      month TEXT NOT NULL,
+      data TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (circle_id, month),
+      FOREIGN KEY (circle_id) REFERENCES circles(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS messages (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       sender_id INTEGER NOT NULL,

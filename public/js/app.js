@@ -9,6 +9,7 @@ import { renderRecitationView } from './views/recitation.js';
 import { renderPlansView } from './views/plans.js';
 import { renderExamsView } from './views/exams.js';
 import { renderReportsView } from './views/reports.js';
+import { renderMonthlyView } from './views/monthly.js';
 import { renderMessagesView } from './views/messages.js';
 
 const appEl = document.getElementById('app');
@@ -28,6 +29,7 @@ const NAV_ITEMS = [
   { id: 'circles', label: 'الحلقات', icon: 'layers', section: 'التنظيم الأكاديمي' },
   { id: 'students', label: 'الطلاب', icon: 'users', section: 'التنظيم الأكاديمي' },
   { id: 'reports', label: 'التقارير والشهادات', icon: 'barChart', section: 'الإنجاز والمتابعة' },
+  { id: 'monthly', label: 'التقرير الشهري', icon: 'printer', section: 'الإنجاز والمتابعة', role: 'teacher' },
   { id: 'messages', label: 'الإشعارات والرسائل', icon: 'message', section: 'الإنجاز والمتابعة' },
 ];
 
@@ -86,7 +88,7 @@ function renderShell() {
             .map(
               (sec) => `
             <div class="nav-section-label">${sec}</div>
-            ${NAV_ITEMS.filter((i) => i.section === sec)
+            ${NAV_ITEMS.filter((i) => i.section === sec && (!i.role || i.role === currentUser.role))
               .map(
                 (item) => `
               <button type="button" class="nav-item ${activeRoute === item.id ? 'active' : ''}" data-route="${item.id}">
@@ -246,6 +248,9 @@ async function navigate(route, extra = {}) {
         break;
       case 'reports':
         await renderReportsView(viewRoot, ctx);
+        break;
+      case 'monthly':
+        await renderMonthlyView(viewRoot);
         break;
       case 'messages':
         await renderMessagesView(viewRoot, ctx);
