@@ -131,7 +131,7 @@ export function renderCertificateMarkup(cert) {
       <div class="certificate-inner">
         <div class="cert-bismillah">بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ</div>
         <div style="margin-bottom: 10px; color: var(--gold-600); font-weight: 600; font-size: 0.9rem;">
-          منصة مِحراب لحلقات القرآن الكريم • ${escapeHtml(cert.circle_name || 'حلقة القرآن الكريم')}
+          منصة متابعة الحلقة النموذجية • ${escapeHtml(cert.circle_name || 'حلقة القرآن الكريم')}
         </div>
         <h2 class="cert-heading">${escapeHtml(cert.title || 'شهادة شكر وتقدير')}</h2>
         <div style="color: var(--ink-muted); font-size: 0.95rem;">يُمنح الطالب المتميز</div>

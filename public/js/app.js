@@ -76,7 +76,7 @@ function renderShell() {
         <div class="sidebar-brand">
           <div class="brand-logo">${icons.logo}</div>
           <div>
-            <div class="brand-title">مِحراب</div>
+            <div class="brand-title">متابعة الحلقة النموذجية</div>
             <div class="brand-subtitle">حلقات القرآن الكريم</div>
           </div>
         </div>
