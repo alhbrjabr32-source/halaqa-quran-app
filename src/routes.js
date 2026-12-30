@@ -1111,6 +1111,90 @@ router.get('/reports/overview', requireAuth, (req, res) => {
 });
 
 // ==========================================
+// MONTHLY REPORT (التقرير الشهري للحلقة)
+// ==========================================
+
+// ما يمكن تعبئته تلقائياً من سجلات الشهر؛ والباقي يكتبه المعلم ويُحفظ كما هو.
+function monthlyRow(student, month) {
+  const from = `${month}-01`;
+  const to = `${month}-31`;
+  const plans = db
+    .prepare(`SELECT * FROM plans WHERE student_id = ? AND start_date <= ? AND end_date >= ? ORDER BY start_date, id`)
+    .all(student.id, to, from);
+  const recs = db
+    .prepare(`SELECT * FROM recitations WHERE student_id = ? AND date BETWEEN ? AND ? ORDER BY date, id`)
+    .all(student.id, from, to);
+  const absences = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM attendance WHERE student_id = ? AND date BETWEEN ? AND ? AND status IN ('absent', 'excused')`
+    )
+    .get(student.id, from, to).cnt;
+  const attendanceDays = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM attendance WHERE student_id = ? AND date BETWEEN ? AND ?`)
+    .get(student.id, from, to).cnt;
+  const exam = db
+    .prepare(
+      `SELECT ROUND(AVG(100.0 * r.score / e.max_score)) AS score
+       FROM exam_results r JOIN exams e ON e.id = r.exam_id
+       WHERE r.student_id = ? AND e.exam_date BETWEEN ? AND ? AND e.max_score > 0`
+    )
+    .get(student.id, from, to).score;
+
+  const hifzPlans = plans.filter((p) => p.type === 'hifz');
+  const hifz = recs.filter((r) => r.type === 'hifz');
+  const review = recs.filter((r) => r.type.startsWith('revision'));
+  const range = (list) => {
+    const names = [...new Set(list.map((r) => r.surah_name))];
+    return names.length > 1 ? `${names[0]} الى ${names[names.length - 1]}` : names[0] || '';
+  };
+  return {
+    id: student.id,
+    name: student.full_name,
+    values: {
+      planFrom: hifzPlans[0]?.surah_from || '',
+      planTo: hifzPlans[hifzPlans.length - 1]?.surah_to || '',
+      planReview: plans.filter((p) => p.type === 'revision').map((p) => `${p.surah_from} الى ${p.surah_to}`).join('، '),
+      doneFrom: hifz.length ? `${hifz[0].surah_name} - ${hifz[0].ayah_from}` : '',
+      doneTo: hifz.length ? `${hifz[hifz.length - 1].surah_name} - ${hifz[hifz.length - 1].ayah_to}` : '',
+      doneReview: range(review),
+      absences: attendanceDays ? String(absences) : '',
+      examHifz: exam === null ? '' : String(exam),
+    },
+  };
+}
+
+router.get('/monthly-report', requireAuth, requireRole('teacher'), (req, res) => {
+  const month = String(req.query.month || '');
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return res.status(400).json({ error: 'الشهر غير صحيح' });
+  const circle = db
+    .prepare(`SELECT c.*, u.name AS teacher_name FROM circles c LEFT JOIN users u ON u.id = c.teacher_id WHERE c.id = ?`)
+    .get(Number(req.query.circle_id));
+  if (!circle) return res.status(404).json({ error: 'الحلقة غير موجودة' });
+  const students = db.prepare(`SELECT id, full_name FROM students WHERE circle_id = ? ORDER BY id`).all(circle.id);
+  const saved = db.prepare(`SELECT data FROM monthly_reports WHERE circle_id = ? AND month = ?`).get(circle.id, month);
+  res.json({
+    circle,
+    students: students.map((s) => monthlyRow(s, month)),
+    saved: saved ? JSON.parse(saved.data) : {},
+  });
+});
+
+router.put('/monthly-report', requireAuth, requireRole('teacher'), (req, res) => {
+  const { circle_id, month, data } = req.body || {};
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(month)) || !data || typeof data !== 'object') {
+    return res.status(400).json({ error: 'بيانات التقرير غير صحيحة' });
+  }
+  if (!db.prepare(`SELECT id FROM circles WHERE id = ?`).get(Number(circle_id))) {
+    return res.status(404).json({ error: 'الحلقة غير موجودة' });
+  }
+  db.prepare(
+    `INSERT INTO monthly_reports (circle_id, month, data) VALUES (?, ?, ?)
+     ON CONFLICT(circle_id, month) DO UPDATE SET data = excluded.data, updated_at = datetime('now')`
+  ).run(Number(circle_id), month, JSON.stringify(data));
+  res.json({ ok: true });
+});
+
+// ==========================================
 // MESSAGES (التواصل مع ولي الأمر)
 // ==========================================
 
