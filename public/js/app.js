@@ -22,17 +22,17 @@ let unreadMessages = 0;
 let routeExtra = {};
 
 const NAV_ITEMS = [
-  { id: 'dashboard', label: 'الرئيسية', icon: 'home', section: 'المتابعة اليومية' },
-  { id: 'recitation', label: 'التسميع والحفظ', icon: 'bookOpen', section: 'المتابعة اليومية' },
-  { id: 'attendance', label: 'الحضور والغياب', icon: 'checkSquare', section: 'المتابعة اليومية' },
-  { id: 'plans', label: 'خطط الحفظ', icon: 'target', section: 'التنظيم الأكاديمي' },
-  { id: 'activities', label: 'خطط الدروس والأنشطة', icon: 'layers', section: 'التنظيم الأكاديمي', role: 'teacher' },
-  { id: 'exams', label: 'الاختبارات', icon: 'clipboard', section: 'التنظيم الأكاديمي' },
-  { id: 'circles', label: 'الحلقات', icon: 'layers', section: 'التنظيم الأكاديمي' },
-  { id: 'students', label: 'الطلاب', icon: 'users', section: 'التنظيم الأكاديمي' },
-  { id: 'reports', label: 'التقارير والشهادات', icon: 'barChart', section: 'الإنجاز والمتابعة' },
-  { id: 'monthly', label: 'التقرير الشهري', icon: 'printer', section: 'الإنجاز والمتابعة', role: 'teacher' },
-  { id: 'messages', label: 'الإشعارات والرسائل', icon: 'message', section: 'الإنجاز والمتابعة' },
+  { id: 'dashboard', label: 'الرئيسية', icon: 'home', section: 'اليوم' },
+  { id: 'attendance', label: 'الحضور', icon: 'checkSquare', section: 'اليوم' },
+  { id: 'recitation', label: 'التسميع والمراجعة', icon: 'bookOpen', section: 'اليوم' },
+  { id: 'students', label: 'الطلاب والأبناء', icon: 'users', section: 'الدروس والمتابعة' },
+  { id: 'circles', label: 'الحلقات', icon: 'layers', section: 'الدروس والمتابعة' },
+  { id: 'plans', label: 'خطط الحفظ', icon: 'target', section: 'الدروس والمتابعة' },
+  { id: 'activities', label: 'الدروس والأنشطة', icon: 'layers', section: 'الدروس والمتابعة', role: 'teacher' },
+  { id: 'exams', label: 'الاختبارات', icon: 'clipboard', section: 'الدروس والمتابعة' },
+  { id: 'reports', label: 'التقارير والشهادات', icon: 'barChart', section: 'المتابعة والتواصل' },
+  { id: 'monthly', label: 'التقرير الشهري', icon: 'printer', section: 'المتابعة والتواصل', role: 'teacher' },
+  { id: 'messages', label: 'المحادثات والإشعارات', icon: 'message', section: 'المتابعة والتواصل' },
 ];
 
 function getNavLabel(item) {
@@ -134,6 +134,11 @@ function renderShell() {
           </div>
           <div class="topbar-actions">
             <span class="role-chip">${escapeHtml(ROLE_LABELS[currentUser.role] || '')}</span>
+            <div class="platform-search">
+              <span class="platform-search-icon">${icons.search || icons.message}</span>
+              <input type="search" id="platform-search-input" autocomplete="off" placeholder="ابحث في المنصة" aria-label="البحث في المنصة" />
+              <div class="platform-search-results" id="platform-search-results" hidden></div>
+            </div>
             <button type="button" class="icon-btn" id="topbar-msg-btn" title="الرسائل">
               ${icons.message}
               <span class="dot-badge" id="topbar-msg-badge" style="display:${unreadMessages > 0 ? 'grid' : 'none'}">${unreadMessages || ''}</span>
@@ -189,11 +194,55 @@ function renderShell() {
     navigate('messages', { initialTab: 'notifications' });
   });
   document.querySelector('#topbar-msg-btn')?.addEventListener('click', () => {
-    navigate('messages', { initialTab: 'messages' });
+    navigate('messages', { initialTab: 'chats' });
   });
   document.querySelector('#topbar-theme-btn')?.addEventListener('click', () => {
     document.body.classList.toggle('dark-theme');
     localStorage.setItem('sajill_theme', document.body.classList.contains('dark-theme') ? 'dark' : 'light');
+  });
+
+  const platformSearchInput = document.querySelector('#platform-search-input');
+  const platformSearchResults = document.querySelector('#platform-search-results');
+  const renderPlatformSearch = (query) => {
+    if (!platformSearchResults || !platformSearchInput) return;
+    const term = query.trim().toLowerCase();
+    if (!term) {
+      platformSearchResults.hidden = true;
+      platformSearchResults.innerHTML = '';
+      return;
+    }
+    const matches = NAV_ITEMS.filter((item) =>
+      (!item.role || item.role === currentUser.role) &&
+      `${getNavLabel(item)} ${item.section}`.toLowerCase().includes(term)
+    ).slice(0, 6);
+    platformSearchResults.innerHTML = matches.length
+      ? matches.map((item) => `
+          <button type="button" class="platform-search-result" data-platform-route="${item.id}">
+            <span>${item.icon === 'message' ? icons.message : item.icon === 'users' ? icons.users : icons[item.icon] || icons.home}</span>
+            <div><strong>${escapeHtml(getNavLabel(item))}</strong><small>${escapeHtml(item.section)}</small></div>
+          </button>
+        `).join('')
+      : '<div class="platform-search-empty">لا توجد صفحة مطابقة</div>';
+    platformSearchResults.hidden = false;
+  };
+  platformSearchInput?.addEventListener('input', (event) => renderPlatformSearch(event.target.value));
+  platformSearchInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      const first = platformSearchResults?.querySelector('[data-platform-route]');
+      if (first) first.click();
+    }
+  });
+  platformSearchResults?.addEventListener('click', (event) => {
+    const result = event.target.closest('[data-platform-route]');
+    if (!result) return;
+    platformSearchInput.value = '';
+    platformSearchResults.hidden = true;
+    navigate(result.dataset.platformRoute);
+  });
+  document.addEventListener('pointerdown', (event) => {
+    if (!event.target.closest('.platform-search')) {
+      if (platformSearchResults) platformSearchResults.hidden = true;
+    }
   });
 
   document.querySelector('#logout-btn')?.addEventListener('click', async () => {

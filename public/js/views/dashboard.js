@@ -134,6 +134,31 @@ export async function renderDashboardView(container, ctx) {
 
     <div class="kpi-grid">${kpiHtml}</div>
 
+    <div class="quick-actions" aria-label="الإجراءات السريعة">
+      ${
+        isTeacher
+          ? `
+            <button type="button" data-nav="attendance">${icons.checkSquare}<span><strong>رصد الحضور</strong><small>تسجيل اليوم بسرعة</small></span></button>
+            <button type="button" data-nav="recitation">${icons.bookOpen}<span><strong>تسجيل التسميع</strong><small>حفظ أو مراجعة جديدة</small></span></button>
+            <button type="button" data-nav="students">${icons.users}<span><strong>الطلاب والحلقات</strong><small>عرض الملفات والبيانات</small></span></button>
+            <button type="button" data-nav="messages">${icons.message}<span><strong>المحادثات</strong><small>التواصل والمتابعة</small></span></button>
+          `
+          : isParent
+            ? `
+              <button type="button" data-nav="students">${icons.users}<span><strong>أبنائي</strong><small>متابعة الحسابات والنتائج</small></span></button>
+              <button type="button" data-nav="plans">${icons.target}<span><strong>خطط الحفظ</strong><small>مستوى التقدم الحالي</small></span></button>
+              <button type="button" data-nav="exams">${icons.clipboard}<span><strong>الاختبارات</strong><small>المواعيد والنتائج</small></span></button>
+              <button type="button" data-nav="messages">${icons.message}<span><strong>التواصل</strong><small>المحادثات والإشعارات</small></span></button>
+            `
+            : `
+              <button type="button" data-nav="recitation">${icons.bookOpen}<span><strong>ورد الحفظ</strong><small>التسميع والمراجعة</small></span></button>
+              <button type="button" data-nav="plans">${icons.target}<span><strong>خطة اليوم</strong><small>المهام والمقدار المتبقي</small></span></button>
+              <button type="button" data-nav="exams">${icons.clipboard}<span><strong>اختباراتي</strong><small>المواعيد والنتائج</small></span></button>
+              <button type="button" data-nav="messages">${icons.message}<span><strong>معلمي والحلقات</strong><small>المحادثات والإشعارات</small></span></button>
+            `
+      }
+    </div>
+
     <div class="grid-dashboard">
       <div class="card">
         <div class="card-header">
