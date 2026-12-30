@@ -1,6 +1,13 @@
 import { api } from '../api.js';
 import { escapeHtml, formatDateAr, icons, openModal, showToast } from '../ui.js';
 
+const EXAM_PARTS = [
+  ['hifz', 'درجة الحفظ'],
+  ['tilawah', 'درجة التلاوة'],
+  ['ahkam', 'درجة أحكام التجويد'],
+  ['discipline', 'درجة الانضباط'],
+];
+
 export async function renderExamsView(container, ctx) {
   const { user } = ctx;
   const isTeacher = user.role === 'teacher';
@@ -30,10 +37,6 @@ export async function renderExamsView(container, ctx) {
                 <option value="">جميع الحلقات</option>
                 ${circles.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('')}
               </select>
-            </div>
-            <div class="form-group">
-              <label class="form-label">الدرجة العظمى</label>
-              <input class="form-control" type="number" name="max_score" value="100" min="10" />
             </div>
             <div class="form-group">
               <label class="form-label">تاريخ الاختبار</label>
@@ -88,9 +91,18 @@ export async function renderExamsView(container, ctx) {
                 .join('')}
             </select>
           </div>
+          <div class="form-grid">
+            ${EXAM_PARTS.map(
+              ([key, label]) => `
+              <div class="form-group">
+                <label class="form-label">${label} (من 100)</label>
+                <input class="form-control" type="number" name="${key}" min="0" max="100" step="0.5" required />
+              </div>`
+            ).join('')}
+          </div>
           <div class="form-group">
-            <label class="form-label">الدرجة (من ${exam.max_score})</label>
-            <input class="form-control" type="number" name="score" min="0" max="${exam.max_score}" step="0.5" value="95" required />
+            <label class="form-label">المجموع الكلي (من 400)</label>
+            <input class="form-control" id="rs-total" readonly value="—" />
           </div>
           <div class="form-group">
             <label class="form-label">ملاحظة وتقييم اللجنة</label>
@@ -104,6 +116,23 @@ export async function renderExamsView(container, ctx) {
       `,
       onMount: (root, close) => {
         root.querySelector('#rs-cancel')?.addEventListener('click', close);
+        const form = root.querySelector('#result-form');
+        const showTotal = () => {
+          const marks = EXAM_PARTS.map(([key]) => form.elements[key].value);
+          root.querySelector('#rs-total').value = marks.every((m) => m !== '')
+            ? marks.reduce((sum, m) => sum + Number(m), 0)
+            : '—';
+        };
+        // اختيار طالب سبق رصد درجاته يعرضها للتعديل.
+        const fill = () => {
+          const saved = exam.results.find((r) => r.student_id === Number(form.elements.student_id.value));
+          EXAM_PARTS.forEach(([key]) => { form.elements[key].value = saved?.[key] ?? ''; });
+          form.elements.feedback.value = saved?.feedback || '';
+          showTotal();
+        };
+        form.elements.student_id.addEventListener('change', fill);
+        form.addEventListener('input', showTotal);
+        fill();
         root.querySelector('#result-form')?.addEventListener('submit', async (e) => {
           e.preventDefault();
           const payload = Object.fromEntries(new FormData(e.target).entries());
@@ -148,7 +177,7 @@ export async function renderExamsView(container, ctx) {
                   <div style="font-size:0.88rem; color:var(--ink-secondary); margin-top:4px;">
                     <strong>النطاق:</strong> ${escapeHtml(ex.scope)} •
                     <strong>الموعد:</strong> ${formatDateAr(ex.exam_date)} (${escapeHtml(ex.exam_time)}) •
-                    <strong>الدرجة:</strong> ${ex.max_score}
+                    <strong>الدرجة:</strong> ${ex.results.length && ex.results.every((r) => r.hifz === null) ? ex.max_score : 400}
                   </div>
                   ${ex.notes ? `<p style="font-size:0.84rem; color:var(--ink-muted); margin-top:6px;">${escapeHtml(ex.notes)}</p>` : ''}
                 </div>
@@ -171,7 +200,8 @@ export async function renderExamsView(container, ctx) {
                           <thead>
                             <tr>
                               <th>الطالب</th>
-                              <th>الدرجة</th>
+                              ${EXAM_PARTS.map(([, label]) => `<th>${label}</th>`).join('')}
+                              <th>المجموع</th>
                               <th>التقدير</th>
                               <th>ملاحظة اللجنة</th>
                             </tr>
@@ -182,7 +212,8 @@ export async function renderExamsView(container, ctx) {
                                 (res) => `
                               <tr>
                                 <td><strong>${escapeHtml(res.student_name)}</strong></td>
-                                <td class="tabular"><strong>${res.score}</strong> / ${ex.max_score}</td>
+                                ${EXAM_PARTS.map(([key]) => `<td class="tabular">${res[key] ?? '—'}</td>`).join('')}
+                                <td class="tabular"><strong>${res.score}</strong> / ${res.hifz === null ? ex.max_score : 400}</td>
                                 <td><span class="badge badge-success">${escapeHtml(res.grade)}</span></td>
                                 <td style="font-size:0.84rem; color:var(--ink-secondary);">${escapeHtml(res.feedback || '—')}</td>
                               </tr>

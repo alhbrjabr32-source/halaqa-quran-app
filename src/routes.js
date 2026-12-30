@@ -15,6 +15,10 @@ function getToday() {
   return new Date().toISOString().slice(0, 10);
 }
 
+// درجات الاختبار الأربع، كل منها من 100.
+const EXAM_PARTS = ['hifz', 'tilawah', 'ahkam', 'discipline'];
+const EXAM_TOTAL = EXAM_PARTS.length * 100;
+
 function scoreToGradeLabel(score, maxScore = 100) {
   const pct = maxScore > 0 ? (score / maxScore) * 100 : 0;
   if (pct >= 90) return 'ممتاز';
@@ -866,6 +870,79 @@ router.delete('/plans/:id', requireAuth, requireRole('teacher'), (req, res) => {
 });
 
 // ==========================================
+// LESSON & ACTIVITY PLANS (خطط الدروس والأنشطة)
+// ==========================================
+
+function readSchedulePlan(body) {
+  const text = (v) => String(v ?? '').trim();
+  const count = (v) => (text(v) === '' ? null : Number(v));
+  const plan = {
+    kind: body.kind,
+    circle_id: body.circle_id ? Number(body.circle_id) : null,
+    title: text(body.title),
+    date: text(body.date),
+    place: text(body.place),
+    target_count: count(body.target_count),
+    participants_count: count(body.participants_count),
+    status: body.status || 'planned',
+    notes: text(body.notes),
+  };
+  const validCount = (n) => n === null || (Number.isInteger(n) && n >= 0);
+  const valid =
+    ['lesson', 'activity'].includes(plan.kind) &&
+    ['planned', 'done', 'postponed', 'cancelled'].includes(plan.status) &&
+    plan.title &&
+    plan.place &&
+    /^\d{4}-\d{2}-\d{2}$/.test(plan.date) &&
+    validCount(plan.target_count) &&
+    validCount(plan.participants_count) &&
+    (plan.circle_id === null || db.prepare(`SELECT id FROM circles WHERE id = ?`).get(plan.circle_id));
+  return valid ? plan : null;
+}
+
+const SCHEDULE_ERROR = 'يرجى إدخال الاسم والتاريخ والمكان، وأن تكون الأعداد صحيحة';
+
+router.get('/schedule-plans', requireAuth, requireRole('teacher'), (_req, res) => {
+  res.json(
+    db
+      .prepare(
+        `SELECT p.*, c.name AS circle_name FROM schedule_plans p
+         LEFT JOIN circles c ON c.id = p.circle_id
+         ORDER BY p.date DESC, p.id DESC`
+      )
+      .all()
+  );
+});
+
+router.post('/schedule-plans', requireAuth, requireRole('teacher'), (req, res) => {
+  const plan = readSchedulePlan(req.body || {});
+  if (!plan) return res.status(400).json({ error: SCHEDULE_ERROR });
+  const columns = Object.keys(plan);
+  const result = db
+    .prepare(`INSERT INTO schedule_plans (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
+    .run(...Object.values(plan));
+  res.status(201).json({ id: Number(result.lastInsertRowid), ...plan });
+});
+
+router.put('/schedule-plans/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  const existing = db.prepare(`SELECT * FROM schedule_plans WHERE id = ?`).get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'الخطة غير موجودة' });
+  const plan = readSchedulePlan({ ...existing, ...req.body });
+  if (!plan) return res.status(400).json({ error: SCHEDULE_ERROR });
+  const columns = Object.keys(plan);
+  db.prepare(`UPDATE schedule_plans SET ${columns.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`).run(
+    ...Object.values(plan),
+    existing.id
+  );
+  res.json({ id: existing.id, ...plan });
+});
+
+router.delete('/schedule-plans/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  db.prepare(`DELETE FROM schedule_plans WHERE id = ?`).run(req.params.id);
+  res.json({ ok: true });
+});
+
+// ==========================================
 // EXAMS (الاختبارات)
 // ==========================================
 
@@ -896,7 +973,7 @@ router.get('/exams', requireAuth, (req, res) => {
 });
 
 router.post('/exams', requireAuth, requireRole('teacher'), (req, res) => {
-  const { circle_id, title, scope, exam_date, exam_time, max_score, notes } = req.body || {};
+  const { circle_id, title, scope, exam_date, exam_time, notes } = req.body || {};
   if (!title || !scope || !exam_date) {
     return res.status(400).json({ error: 'يرجى تعبئة عنوان الاختبار والنطاق والتاريخ' });
   }
@@ -911,7 +988,7 @@ router.post('/exams', requireAuth, requireRole('teacher'), (req, res) => {
       scope,
       exam_date,
       exam_time || '4:30 م',
-      Number(max_score) || 100,
+      EXAM_TOTAL,
       notes || '',
       req.user.id
     );
@@ -936,30 +1013,36 @@ router.post('/exams/:id/results', requireAuth, requireRole('teacher'), (req, res
   const examId = Number(req.params.id);
   const exam = db.prepare(`SELECT * FROM exams WHERE id = ?`).get(examId);
   if (!exam) return res.status(404).json({ error: 'الاختبار غير موجود' });
-  const { student_id, score, feedback } = req.body || {};
-  if (!student_id || score === undefined) {
-    return res.status(400).json({ error: 'يرجى اختيار الطالب وإدخال الدرجة' });
+  const { student_id, feedback } = req.body || {};
+  const marks = EXAM_PARTS.map((part) => {
+    const raw = req.body?.[part];
+    return raw === undefined || raw === null || String(raw).trim() === '' ? NaN : Number(raw);
+  });
+  if (!student_id || !marks.every((m) => m >= 0 && m <= 100)) {
+    return res.status(400).json({ error: 'يرجى اختيار الطالب وإدخال الدرجات الأربع (كل درجة من 0 إلى 100)' });
   }
-  const numScore = Number(score);
-  const grade = scoreToGradeLabel(numScore, exam.max_score);
+  const numScore = marks.reduce((sum, m) => sum + m, 0);
+  const grade = scoreToGradeLabel(numScore, EXAM_TOTAL);
   db.prepare(
-    `INSERT INTO exam_results (exam_id, student_id, score, grade, feedback)
-     VALUES (?, ?, ?, ?, ?)
+    `INSERT INTO exam_results (exam_id, student_id, score, grade, feedback, hifz, tilawah, ahkam, discipline)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(exam_id, student_id) DO UPDATE SET
-       score = excluded.score, grade = excluded.grade, feedback = excluded.feedback, recorded_at = datetime('now')`
-  ).run(examId, Number(student_id), numScore, grade, feedback || '');
+       score = excluded.score, grade = excluded.grade, feedback = excluded.feedback,
+       hifz = excluded.hifz, tilawah = excluded.tilawah, ahkam = excluded.ahkam,
+       discipline = excluded.discipline, recorded_at = datetime('now')`
+  ).run(examId, Number(student_id), numScore, grade, feedback || '', ...marks);
 
   db.prepare(`UPDATE exams SET status = 'completed' WHERE id = ?`).run(examId);
-  if (numScore >= 85) {
+  if (numScore >= EXAM_TOTAL * 0.85) {
     db.prepare(`UPDATE students SET points = points + 20 WHERE id = ?`).run(Number(student_id));
   }
   notifyStudentAndParent(
     Number(student_id),
     `صدرت نتيجة ${exam.title}`,
-    `الدرجة: ${numScore} من ${exam.max_score} (${grade})${feedback ? ` — ${feedback}` : ''}.`,
+    `المجموع: ${numScore} من ${EXAM_TOTAL} (${grade})${feedback ? ` — ${feedback}` : ''}.`,
     'exam'
   );
-  res.json({ ok: true, grade });
+  res.json({ ok: true, grade, total: numScore });
 });
 
 router.delete('/exams/:id', requireAuth, requireRole('teacher'), (req, res) => {
@@ -1132,13 +1215,17 @@ function monthlyRow(student, month) {
   const attendanceDays = db
     .prepare(`SELECT COUNT(*) AS cnt FROM attendance WHERE student_id = ? AND date BETWEEN ? AND ?`)
     .get(student.id, from, to).cnt;
-  const exam = db
+  // متوسط كل درجة لاختبارات الشهر؛ والنتائج القديمة (درجة واحدة) تملأ خانة الحفظ كما كانت.
+  const marks = db
     .prepare(
-      `SELECT ROUND(AVG(100.0 * r.score / e.max_score)) AS score
+      `SELECT ROUND(AVG(r.hifz), 1) AS hifz, ROUND(AVG(r.tilawah), 1) AS tilawah,
+              ROUND(AVG(r.ahkam), 1) AS ahkam, ROUND(AVG(r.discipline), 1) AS discipline,
+              ROUND(AVG(CASE WHEN r.hifz IS NULL AND e.max_score > 0 THEN 100.0 * r.score / e.max_score END)) AS legacy
        FROM exam_results r JOIN exams e ON e.id = r.exam_id
-       WHERE r.student_id = ? AND e.exam_date BETWEEN ? AND ? AND e.max_score > 0`
+       WHERE r.student_id = ? AND e.exam_date BETWEEN ? AND ?`
     )
-    .get(student.id, from, to).score;
+    .get(student.id, from, to);
+  const mark = (v) => (v === null ? '' : String(v));
 
   const hifzPlans = plans.filter((p) => p.type === 'hifz');
   const hifz = recs.filter((r) => r.type === 'hifz');
@@ -1158,8 +1245,42 @@ function monthlyRow(student, month) {
       doneTo: hifz.length ? `${hifz[hifz.length - 1].surah_name} - ${hifz[hifz.length - 1].ayah_to}` : '',
       doneReview: range(review),
       absences: attendanceDays ? String(absences) : '',
-      examHifz: exam === null ? '' : String(exam),
+      examHifz: mark(marks.hifz ?? marks.legacy),
+      examTilawah: mark(marks.tilawah),
+      examAhkam: mark(marks.ahkam),
+      examDiscipline: mark(marks.discipline),
     },
+  };
+}
+
+// صفوف جدولي الدروس والأنشطة في التقرير؛ أرقام المفاتيح هي ترتيب الأعمدة في الجدول.
+function monthlyPlans(circleId, month) {
+  const rows = db
+    .prepare(
+      `SELECT * FROM schedule_plans
+       WHERE (circle_id = ? OR circle_id IS NULL) AND date BETWEEN ? AND ?
+       ORDER BY id`
+    )
+    .all(circleId, `${month}-01`, `${month}-31`);
+  const executed = (p) =>
+    p.status === 'done'
+      ? [new Date(`${p.date}T12:00:00Z`).toLocaleDateString('ar-EG', { weekday: 'long', timeZone: 'UTC' }), p.date]
+      : ['', ''];
+  const reason = (p) => (['postponed', 'cancelled'].includes(p.status) ? p.notes || '' : '');
+  return {
+    lessons: rows
+      .filter((p) => p.kind === 'lesson')
+      .map((p) => {
+        const [day, date] = executed(p);
+        return { id: p.id, cells: { 0: p.title, 1: day, 2: date, 3: reason(p) } };
+      }),
+    activities: rows
+      .filter((p) => p.kind === 'activity')
+      .map((p) => {
+        const [day, date] = executed(p);
+        const count = p.status === 'done' ? String(p.participants_count ?? '') : '';
+        return { id: p.id, cells: { 4: p.title, 5: day, 6: date, 8: count, 9: reason(p) } };
+      }),
   };
 }
 
@@ -1176,6 +1297,7 @@ router.get('/monthly-report', requireAuth, requireRole('teacher'), (req, res) =>
     circle,
     students: students.map((s) => monthlyRow(s, month)),
     saved: saved ? JSON.parse(saved.data) : {},
+    plans: monthlyPlans(circle.id, month),
   });
 });
 

@@ -96,7 +96,7 @@ export async function renderMonthlyView(container) {
   function draw() {
     const [year, month] = target.month.split('-');
     const monthName = MONTHS[Number(month) - 1];
-    const lessons = Number(val('lessonRows', 4));
+    let lessons = Number(val('lessonRows', 4));
     const deficits = Number(val('deficitRows', 7));
     // يُقترح المثالي فقط إذا انفرد طالب بأعلى مجموع؛ وعند التعادل يختاره المعلم.
     const ranked = report.students
@@ -105,6 +105,26 @@ export async function renderMonthlyView(container) {
     const best = ranked[0] && (!ranked[1] || total(ranked[0]) !== total(ranked[1])) ? ranked[0] : null;
     const vertical = (label) => `<th class="vertical" rowspan="2"><span>${label}</span></th>`;
     const rows = (n, make) => Array.from({ length: n }, (_, i) => make(i)).join('');
+
+    // الدروس والأنشطة المسجلة تملأ الصفوف الخالية؛ وما كتبه المعلم يدوياً يبقى في مكانه.
+    function place(items, columns) {
+      const slots = [];
+      let i = 0;
+      items.forEach((item) => {
+        while (columns.some((j) => val(`l${i}.${j}`))) i += 1;
+        slots[i] = item;
+        i += 1;
+      });
+      return slots;
+    }
+    const lessonSlots = place(report.plans.lessons, [0, 1, 2, 3]);
+    const activitySlots = place(report.plans.activities, [4, 5, 6, 7, 8, 9]);
+    const planCell = (i, j) => {
+      const item = (j < 4 ? lessonSlots : activitySlots)[i];
+      return item ? cell(`p${item.id}.${j}`, item.cells[j]) : cell(`l${i}.${j}`);
+    };
+
+    lessons = Math.max(lessons, lessonSlots.length, activitySlots.length);
 
     sheet.innerHTML = `
       <h3>التقرير الشهري للحلقات لعام ${Number(year).toLocaleString('ar-EG', { useGrouping: false })}م</h3>
@@ -149,7 +169,7 @@ export async function renderMonthlyView(container) {
             ${['م', 'عنوان الدرس', 'يوم التنفيذ', 'تاريخ التنفيذ', 'أسباب التعثر', 'نوع النشاط', 'يوم التنفيذ', 'تاريخ التنفيذ', 'المنفذ', 'عدد حضور الطلاب', 'أسباب التعثر']
               .map((h) => `<th>${h}</th>`).join('')}
           </tr></thead>
-          <tbody>${rows(lessons, (i) => `<tr><td>${i + 1}</td>${rows(10, (j) => cell(`l${i}.${j}`))}</tr>`)}</tbody>
+          <tbody>${rows(lessons, (i) => `<tr><td>${i + 1}</td>${rows(10, (j) => planCell(i, j))}</tr>`)}</tbody>
         </table>
         <table>
           <colgroup>${[2.5, 18.5, 9, 22, 20, 28].map((w) => `<col style="width:${w}%">`).join('')}</colgroup>
