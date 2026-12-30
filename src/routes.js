@@ -1608,8 +1608,10 @@ router.post('/messages/:id/read', requireAuth, (req, res) => {
 
 function canCommunicate(user, recipientId) {
   if (!recipientId || recipientId === user.id) return false;
-  const recipient = db.prepare(`SELECT id, role FROM users WHERE id = ?`).get(recipientId);
+  const recipient = db.prepare(`SELECT id, role, blocked, privacy_who_can_chat FROM users WHERE id = ?`).get(recipientId);
   if (!recipient) return false;
+  if (recipient.blocked) return false;
+  if (recipient.privacy_who_can_chat === 'nobody') return false;
 
   if (user.role === 'teacher') {
     if (recipient.role === 'teacher') return true;
@@ -1656,8 +1658,10 @@ function isConversationMember(conversationId, userId) {
 
 router.get('/conversations', requireAuth, (req, res) => {
   const search = String(req.query.q || '').trim();
+  const tab = String(req.query.tab || 'all');
   let rows = db.prepare(`
-    SELECT c.*, cm.is_pinned, cm.is_muted, cm.last_read_message_id,
+    SELECT c.*, cm.is_pinned, cm.is_muted, cm.is_archived, cm.is_favorite,
+      cm.last_read_message_id, cm.scroll_message_id,
       (SELECT COUNT(*) FROM conversation_messages cmg
        WHERE cmg.conversation_id = c.id
          AND cmg.sender_id <> ?
@@ -1694,6 +1698,18 @@ router.get('/conversations', requireAuth, (req, res) => {
     conversation.title = title;
     return conversation;
   });
+
+  if (tab === 'unread') {
+    rows = rows.filter((row) => Number(row.unread_count) > 0 && !row.is_archived);
+  } else if (tab === 'favorite') {
+    rows = rows.filter((row) => row.is_favorite && !row.is_archived);
+  } else if (tab === 'groups') {
+    rows = rows.filter((row) => row.type === 'group' && !row.is_archived);
+  } else if (tab === 'archived') {
+    rows = rows.filter((row) => row.is_archived);
+  } else {
+    rows = rows.filter((row) => !row.is_archived);
+  }
 
   if (search) {
     const term = search.toLowerCase();
@@ -1759,7 +1775,10 @@ router.post('/conversations', requireAuth, (req, res) => {
   const addMember = db.prepare(`
     INSERT OR IGNORE INTO conversation_members (conversation_id, user_id) VALUES (?, ?)
   `);
-  addMember.run(conversationId, req.user.id);
+  db.prepare(`
+    INSERT INTO conversation_members (conversation_id, user_id, role)
+    VALUES (?, ?, 'admin')
+  `).run(conversationId, req.user.id);
   const memberIds = recipientIds.length
     ? recipientIds
     : db.prepare(`
@@ -1787,11 +1806,14 @@ router.get('/conversations/:id/messages', requireAuth, (req, res) => {
     WHERE conversation_id = ? AND sender_id <> ? AND delivered_at IS NULL
   `).run(conversationId, req.user.id);
 
-  db.prepare(`
-    UPDATE conversation_messages
-    SET read_at = COALESCE(read_at, datetime('now'))
-    WHERE conversation_id = ? AND sender_id <> ? AND read_at IS NULL
-  `).run(conversationId, req.user.id);
+  const privacy = db.prepare(`SELECT privacy_read_receipts FROM users WHERE id = ?`).get(req.user.id);
+  if (!privacy || privacy.privacy_read_receipts) {
+    db.prepare(`
+      UPDATE conversation_messages
+      SET read_at = COALESCE(read_at, datetime('now'))
+      WHERE conversation_id = ? AND sender_id <> ? AND read_at IS NULL
+    `).run(conversationId, req.user.id);
+  }
 
   const last = db.prepare(`
     SELECT id FROM conversation_messages
@@ -1804,6 +1826,12 @@ router.get('/conversations/:id/messages', requireAuth, (req, res) => {
     `).run(last.id, conversationId, req.user.id);
   }
 
+  const beforeId = req.query.before_id ? Number(req.query.before_id) : null;
+  const limit = Math.min(100, Math.max(20, Number(req.query.limit) || 50));
+  const messageWhere = beforeId
+    ? 'WHERE m.conversation_id = ? AND m.id < ?'
+    : 'WHERE m.conversation_id = ?';
+  const messageParams = beforeId ? [conversationId, beforeId, limit] : [conversationId, limit];
   const messages = db.prepare(`
     SELECT m.*,
       u.name AS sender_name, u.role AS sender_role,
@@ -1813,9 +1841,10 @@ router.get('/conversations/:id/messages', requireAuth, (req, res) => {
     JOIN users u ON u.id = m.sender_id
     LEFT JOIN conversation_messages reply ON reply.id = m.reply_to_id
     LEFT JOIN users reply_sender ON reply_sender.id = reply.sender_id
-    WHERE m.conversation_id = ?
-    ORDER BY m.id ASC
-  `).all(conversationId);
+    ${messageWhere}
+    ORDER BY m.id DESC
+    LIMIT ?
+  `).all(...messageParams).reverse();
 
   const typing = db.prepare(`
     SELECT u.id, u.name
@@ -1897,10 +1926,17 @@ router.post('/conversations/:id/read', requireAuth, (req, res) => {
   }
   db.prepare(`
     UPDATE conversation_messages
-    SET delivered_at = COALESCE(delivered_at, datetime('now')),
-        read_at = COALESCE(read_at, datetime('now'))
+    SET delivered_at = COALESCE(delivered_at, datetime('now'))
     WHERE conversation_id = ? AND sender_id <> ?
   `).run(conversationId, req.user.id);
+  const privacy = db.prepare(`SELECT privacy_read_receipts FROM users WHERE id = ?`).get(req.user.id);
+  if (!privacy || privacy.privacy_read_receipts) {
+    db.prepare(`
+      UPDATE conversation_messages
+      SET read_at = COALESCE(read_at, datetime('now'))
+      WHERE conversation_id = ? AND sender_id <> ?
+    `).run(conversationId, req.user.id);
+  }
   const last = db.prepare(`
     SELECT id FROM conversation_messages
     WHERE conversation_id = ? ORDER BY id DESC LIMIT 1
@@ -1929,6 +1965,21 @@ router.put('/conversations/:id/preferences', requireAuth, (req, res) => {
       UPDATE conversation_members SET is_muted = ? WHERE conversation_id = ? AND user_id = ?
     `).run(req.body.muted ? 1 : 0, conversationId, req.user.id);
   }
+  if (req.body?.archived !== undefined) {
+    db.prepare(`
+      UPDATE conversation_members SET is_archived = ? WHERE conversation_id = ? AND user_id = ?
+    `).run(req.body.archived ? 1 : 0, conversationId, req.user.id);
+  }
+  if (req.body?.favorite !== undefined) {
+    db.prepare(`
+      UPDATE conversation_members SET is_favorite = ? WHERE conversation_id = ? AND user_id = ?
+    `).run(req.body.favorite ? 1 : 0, conversationId, req.user.id);
+  }
+  if (req.body?.scroll_message_id !== undefined) {
+    db.prepare(`
+      UPDATE conversation_members SET scroll_message_id = ? WHERE conversation_id = ? AND user_id = ?
+    `).run(Number(req.body.scroll_message_id) || 0, conversationId, req.user.id);
+  }
   res.json({ ok: true });
 });
 
@@ -1942,6 +1993,133 @@ router.post('/conversations/:id/typing', requireAuth, (req, res) => {
     VALUES (?, ?, datetime('now'))
     ON CONFLICT(conversation_id, user_id) DO UPDATE SET updated_at = datetime('now')
   `).run(conversationId, req.user.id);
+  res.json({ ok: true });
+});
+
+router.post('/conversation-messages/:id/delete', requireAuth, (req, res) => {
+  const messageId = Number(req.params.id);
+  const message = db.prepare(`
+    SELECT m.* FROM conversation_messages m
+    JOIN conversation_members cm ON cm.conversation_id = m.conversation_id
+    WHERE m.id = ? AND cm.user_id = ?
+  `).get(messageId, req.user.id);
+  if (!message) return res.status(404).json({ error: 'الرسالة غير متاحة لك' });
+  const scope = String(req.body?.scope || 'me');
+  if (scope === 'everyone' && message.sender_id !== req.user.id) {
+    return res.status(403).json({ error: 'لا يمكنك حذف هذه الرسالة للجميع' });
+  }
+  if (scope === 'everyone') {
+    db.prepare(`
+      UPDATE conversation_messages SET deleted_at = datetime('now'), deleted_by = ?, body = ''
+      WHERE id = ?
+    `).run(req.user.id, messageId);
+  } else {
+    db.prepare(`
+      UPDATE conversation_messages SET deleted_at = datetime('now'), deleted_by = ?
+      WHERE id = ?
+    `).run(req.user.id, messageId);
+  }
+  res.json({ ok: true });
+});
+
+router.post('/conversation-messages/:id/forward', requireAuth, (req, res) => {
+  const messageId = Number(req.params.id);
+  const conversationId = req.body?.conversation_id ? Number(req.body.conversation_id) : null;
+  const message = db.prepare(`SELECT * FROM conversation_messages WHERE id = ?`).get(messageId);
+  if (!message || message.deleted_at) return res.status(404).json({ error: 'الرسالة غير متاحة لإعادة التوجيه' });
+  if (!conversationId || !isConversationMember(conversationId, req.user.id)) {
+    return res.status(403).json({ error: 'المحادثة الوجهة غير متاحة لك' });
+  }
+  const clientId = `forward-${messageId}-${conversationId}-${req.user.id}-${Date.now()}`;
+  const result = db.prepare(`
+    INSERT INTO conversation_messages
+      (conversation_id, sender_id, body, client_id, forwarded)
+    VALUES (?, ?, ?, ?, 1)
+  `).run(conversationId, req.user.id, message.body, clientId);
+  db.prepare(`UPDATE conversations SET updated_at = datetime('now') WHERE id = ?`).run(conversationId);
+  res.status(201).json({ ok: true, id: Number(result.lastInsertRowid) });
+});
+
+router.post('/conversation-messages/:id/pin', requireAuth, (req, res) => {
+  const messageId = Number(req.params.id);
+  const message = db.prepare(`
+    SELECT m.* FROM conversation_messages m
+    JOIN conversation_members cm ON cm.conversation_id = m.conversation_id
+    WHERE m.id = ? AND cm.user_id = ?
+  `).get(messageId, req.user.id);
+  if (!message) return res.status(404).json({ error: 'الرسالة غير متاحة لك' });
+  db.prepare(`UPDATE conversation_messages SET is_pinned = ? WHERE id = ?`)
+    .run(req.body?.pinned ? 1 : 0, messageId);
+  res.json({ ok: true });
+});
+
+router.get('/chat-profile/:id', requireAuth, (req, res) => {
+  const userId = Number(req.params.id);
+  const profile = db.prepare(`
+    SELECT id, name, email, role, phone, avatar_url,
+           privacy_last_seen, privacy_read_receipts,
+           privacy_who_can_chat, privacy_group_invites
+    FROM users WHERE id = ? AND blocked = 0
+  `).get(userId);
+  if (!profile) return res.status(404).json({ error: 'المستخدم غير متاح' });
+
+  let sharedCircle = null;
+  if (req.user.role === 'teacher' && profile.role === 'parent') {
+    sharedCircle = db.prepare(`
+      SELECT c.id, c.name FROM circles c
+      JOIN students s ON s.circle_id = c.id
+      WHERE c.teacher_id = ? AND s.parent_id = ? LIMIT 1
+    `).get(req.user.id, userId);
+  } else if (req.user.role === 'parent' && profile.role === 'teacher') {
+    sharedCircle = db.prepare(`
+      SELECT c.id, c.name FROM circles c
+      JOIN students s ON s.circle_id = c.id
+      WHERE s.parent_id = ? AND c.teacher_id = ? LIMIT 1
+    `).get(req.user.id, userId);
+  } else if (req.user.role === 'student' && profile.role === 'teacher') {
+    sharedCircle = db.prepare(`
+      SELECT c.id, c.name FROM circles c
+      JOIN students s ON s.circle_id = c.id
+      WHERE s.user_id = ? AND c.teacher_id = ? LIMIT 1
+    `).get(req.user.id, userId);
+  } else if (req.user.role === 'teacher' && profile.role === 'student') {
+    sharedCircle = db.prepare(`
+      SELECT c.id, c.name FROM circles c
+      JOIN students s ON s.circle_id = c.id
+      WHERE c.teacher_id = ? AND s.user_id = ? LIMIT 1
+    `).get(req.user.id, userId);
+  }
+
+  res.json({
+    id: profile.id,
+    name: profile.name,
+    role: profile.role,
+    avatar_url: profile.avatar_url || '',
+    circle: sharedCircle,
+    phone: req.user.role === 'teacher' || req.user.role === 'parent' ? profile.phone : '',
+  });
+});
+
+router.put('/chat-privacy', requireAuth, (req, res) => {
+  const allowed = {
+    privacy_last_seen: ['everyone', 'contacts', 'nobody'],
+  };
+  if (req.body?.privacy_last_seen && allowed.privacy_last_seen.includes(req.body.privacy_last_seen)) {
+    db.prepare(`UPDATE users SET privacy_last_seen = ? WHERE id = ?`)
+      .run(req.body.privacy_last_seen, req.user.id);
+  }
+  if (req.body?.privacy_read_receipts !== undefined) {
+    db.prepare(`UPDATE users SET privacy_read_receipts = ? WHERE id = ?`)
+      .run(req.body.privacy_read_receipts ? 1 : 0, req.user.id);
+  }
+  if (req.body?.privacy_who_can_chat) {
+    db.prepare(`UPDATE users SET privacy_who_can_chat = ? WHERE id = ?`)
+      .run(String(req.body.privacy_who_can_chat), req.user.id);
+  }
+  if (req.body?.privacy_group_invites) {
+    db.prepare(`UPDATE users SET privacy_group_invites = ? WHERE id = ?`)
+      .run(String(req.body.privacy_group_invites), req.user.id);
+  }
   res.json({ ok: true });
 });
 

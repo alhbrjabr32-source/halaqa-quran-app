@@ -142,6 +142,9 @@ function renderShell() {
               ${icons.bell}
               <span class="dot-badge" id="topbar-bell-badge" style="display:${unreadNotifications > 0 ? 'grid' : 'none'}">${unreadNotifications || ''}</span>
             </button>
+            <button type="button" class="icon-btn" id="topbar-theme-btn" title="تغيير المظهر">
+              ${icons.moon}
+            </button>
           </div>
         </header>
 
@@ -187,6 +190,10 @@ function renderShell() {
   });
   document.querySelector('#topbar-msg-btn')?.addEventListener('click', () => {
     navigate('messages', { initialTab: 'messages' });
+  });
+  document.querySelector('#topbar-theme-btn')?.addEventListener('click', () => {
+    document.body.classList.toggle('dark-theme');
+    localStorage.setItem('sajill_theme', document.body.classList.contains('dark-theme') ? 'dark' : 'light');
   });
 
   document.querySelector('#logout-btn')?.addEventListener('click', async () => {
@@ -284,6 +291,9 @@ function onAuthenticated(user) {
 }
 
 async function boot() {
+  if (localStorage.getItem('sajill_theme') === 'dark') {
+    document.body.classList.add('dark-theme');
+  }
   const token = getToken();
   if (!token) {
     renderAuthView(appEl, onAuthenticated);

@@ -301,6 +301,31 @@ function initSchema() {
   if (!notificationColumns.includes('source_id')) {
     db.exec(`ALTER TABLE notifications ADD COLUMN source_id INTEGER`);
   }
+
+  const conversationMemberColumns = db.prepare(`PRAGMA table_info(conversation_members)`).all().map((c) => c.name);
+  if (!conversationMemberColumns.includes('is_archived')) db.exec(`ALTER TABLE conversation_members ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0`);
+  if (!conversationMemberColumns.includes('is_favorite')) db.exec(`ALTER TABLE conversation_members ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0`);
+  if (!conversationMemberColumns.includes('scroll_message_id')) db.exec(`ALTER TABLE conversation_members ADD COLUMN scroll_message_id INTEGER NOT NULL DEFAULT 0`);
+  if (!conversationMemberColumns.includes('role')) db.exec(`ALTER TABLE conversation_members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'`);
+
+  const conversationColumns = db.prepare(`PRAGMA table_info(conversations)`).all().map((c) => c.name);
+  if (!conversationColumns.includes('image_url')) db.exec(`ALTER TABLE conversations ADD COLUMN image_url TEXT DEFAULT ''`);
+  if (!conversationColumns.includes('description')) db.exec(`ALTER TABLE conversations ADD COLUMN description TEXT DEFAULT ''`);
+  if (!conversationColumns.includes('send_permission')) db.exec(`ALTER TABLE conversations ADD COLUMN send_permission TEXT NOT NULL DEFAULT 'all'`);
+
+  const conversationMessageColumns = db.prepare(`PRAGMA table_info(conversation_messages)`).all().map((c) => c.name);
+  if (!conversationMessageColumns.includes('deleted_at')) db.exec(`ALTER TABLE conversation_messages ADD COLUMN deleted_at TEXT`);
+  if (!conversationMessageColumns.includes('deleted_by')) db.exec(`ALTER TABLE conversation_messages ADD COLUMN deleted_by INTEGER`);
+  if (!conversationMessageColumns.includes('forwarded')) db.exec(`ALTER TABLE conversation_messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0`);
+  if (!conversationMessageColumns.includes('is_pinned')) db.exec(`ALTER TABLE conversation_messages ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0`);
+
+  const userColumns = db.prepare(`PRAGMA table_info(users)`).all().map((c) => c.name);
+  if (!userColumns.includes('avatar_url')) db.exec(`ALTER TABLE users ADD COLUMN avatar_url TEXT DEFAULT ''`);
+  if (!userColumns.includes('privacy_last_seen')) db.exec(`ALTER TABLE users ADD COLUMN privacy_last_seen TEXT NOT NULL DEFAULT 'contacts'`);
+  if (!userColumns.includes('privacy_read_receipts')) db.exec(`ALTER TABLE users ADD COLUMN privacy_read_receipts INTEGER NOT NULL DEFAULT 1`);
+  if (!userColumns.includes('privacy_who_can_chat')) db.exec(`ALTER TABLE users ADD COLUMN privacy_who_can_chat TEXT NOT NULL DEFAULT 'role'`);
+  if (!userColumns.includes('privacy_group_invites')) db.exec(`ALTER TABLE users ADD COLUMN privacy_group_invites TEXT NOT NULL DEFAULT 'contacts'`);
+  if (!userColumns.includes('blocked')) db.exec(`ALTER TABLE users ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0`);
 }
 
 function isCategoryEnabled(userId, category) {

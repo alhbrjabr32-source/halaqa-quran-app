@@ -1667,6 +1667,12 @@ tbody tr:hover {
   min-width: 0;
   flex: 1;
   display: grid;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: right;
+  font-family: var(--font-ui);
+  cursor: pointer;
 }
 
 .chat-panel-person strong {
@@ -1956,6 +1962,173 @@ tbody tr:hover {
 
 .chat-empty {
   min-height: 220px;
+}
+
+.chat-tabs {
+  display: flex;
+  gap: 4px;
+  height: 44px;
+  align-items: center;
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-bottom: 0;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  background: var(--bg-surface);
+  padding: 5px 8px;
+}
+
+.chat-tabs button {
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  border-radius: var(--radius-pill);
+  height: 32px;
+  padding: 0 13px;
+  font-family: var(--font-ui);
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.chat-tabs button.active {
+  background: var(--emerald-100);
+  color: var(--emerald-800);
+  font-weight: 700;
+}
+
+.chat-tabs + .chat-shell {
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
+
+.chat-bubble.selected {
+  outline: 3px solid rgba(197, 151, 70, 0.35);
+  background: var(--gold-50);
+}
+
+.chat-message-text.deleted {
+  color: var(--ink-muted);
+  font-style: italic;
+}
+
+.forwarded-label {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 0.68rem;
+  margin-bottom: 3px;
+}
+
+.message-action-list,
+.forward-list,
+.delete-message-actions {
+  display: grid;
+  gap: 7px;
+}
+
+.message-action,
+.forward-conversation {
+  min-height: 46px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  text-align: right;
+  font-family: var(--font-ui);
+  cursor: pointer;
+}
+
+.message-action span {
+  margin-right: 8px;
+  font-weight: 600;
+}
+
+.message-action:hover,
+.forward-conversation:hover {
+  background: var(--emerald-50);
+}
+
+.message-action.danger {
+  color: var(--status-danger);
+}
+
+.delete-message-actions {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.chat-profile-card {
+  display: grid;
+  justify-items: center;
+  gap: 5px;
+  text-align: center;
+  padding: 14px 8px;
+}
+
+.chat-profile-avatar {
+  width: 76px;
+  height: 76px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(145deg, var(--emerald-700), var(--emerald-500));
+  color: #fff;
+  font-size: 1.15rem;
+  font-weight: 800;
+  margin-bottom: 4px;
+}
+
+.chat-profile-card strong {
+  color: var(--emerald-900);
+  font-size: 1.05rem;
+}
+
+.chat-profile-card span,
+.chat-profile-card small {
+  color: var(--ink-muted);
+}
+
+body.dark-theme {
+  --bg-canvas: #111b18;
+  --bg-surface: #17231f;
+  --bg-surface-soft: #20302b;
+  --bg-sidebar: #0a1512;
+  --ink-primary: #edf5f1;
+  --ink-secondary: #becbc5;
+  --ink-muted: #91a49d;
+  --border-subtle: #30423c;
+  --emerald-50: #1b3029;
+  --emerald-100: #24443a;
+  --emerald-900: #edf7f3;
+  color-scheme: dark;
+}
+
+body.dark-theme .chat-sidebar,
+body.dark-theme .chat-panel-header,
+body.dark-theme .chat-compose,
+body.dark-theme .chat-reply-bar,
+body.dark-theme .chat-message-search,
+body.dark-theme .chat-tabs,
+body.dark-theme .chat-shell,
+body.dark-theme .notification-center,
+body.dark-theme .chat-conversation.active,
+body.dark-theme .chat-conversation:hover,
+body.dark-theme .chat-bubble,
+body.dark-theme .modal-box {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+body.dark-theme .chat-panel {
+  background:
+    linear-gradient(rgba(17, 27, 24, 0.94), rgba(17, 27, 24, 0.94)),
+    radial-gradient(circle at 20% 20%, #30423c 0 1px, transparent 2px);
+}
+
+body.dark-theme .outgoing .chat-bubble {
+  background: #1e473b;
+  border-color: #2c5a4c;
+}
+
+body.dark-theme .chat-day-divider span {
+  background: #17231f;
 }
 
 /* ==========================================================

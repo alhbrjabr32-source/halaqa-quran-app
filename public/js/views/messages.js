@@ -62,9 +62,12 @@ export async function renderMessagesView(container, ctx) {
   let loadingChat = false;
   let typingUsers = [];
   let pollTimer = null;
+  let conversationTab = 'all';
+  let selectedMessages = new Set();
+  let contextMenuMessage = null;
 
   async function loadConversations() {
-    conversations = await api.get(`/conversations?q=${encodeURIComponent(chatSearch)}`);
+    conversations = await api.get(`/conversations?q=${encodeURIComponent(chatSearch)}&tab=${conversationTab}`);
   }
 
   async function loadChat(conversationId, markRead = true) {
@@ -193,6 +196,101 @@ export async function renderMessagesView(container, ctx) {
     });
   }
 
+  function openMessageMenu(messageId) {
+    const message = messages.find((item) => item.id === messageId);
+    if (!message) return;
+    openModal({
+      title: 'خيارات الرسالة',
+      bodyHtml: `
+        <div class="message-action-list">
+          <button type="button" class="message-action" data-msg-action="reply">↩ <span>رد</span></button>
+          <button type="button" class="message-action" data-msg-action="copy">⧉ <span>نسخ النص</span></button>
+          <button type="button" class="message-action" data-msg-action="forward">➤ <span>إعادة توجيه</span></button>
+          ${message.sender_id === user.id ? '<button type="button" class="message-action" data-msg-action="pin">📌 <span>تثبيت / إلغاء التثبيت</span></button>' : ''}
+          <button type="button" class="message-action danger" data-msg-action="delete">🗑 <span>حذف</span></button>
+        </div>
+      `,
+      onMount: (root, close) => {
+        root.querySelectorAll('[data-msg-action]').forEach((button) => {
+          button.addEventListener('click', async () => {
+            const action = button.dataset.msgAction;
+            if (action === 'reply') {
+              replyTo = message;
+              close();
+              render();
+              container.querySelector('#chat-text-input')?.focus();
+            } else if (action === 'copy') {
+              try { await navigator.clipboard.writeText(message.body); } catch {}
+              showToast('تم نسخ النص');
+              close();
+            } else if (action === 'pin') {
+              await api.post(`/conversation-messages/${messageId}/pin`, { pinned: !message.is_pinned });
+              close();
+              await loadChat(selectedConversationId);
+              render();
+            } else if (action === 'forward') {
+              close();
+              openForwardModal(message);
+            } else if (action === 'delete') {
+              close();
+              openDeleteModal(message);
+            }
+          });
+        });
+      },
+    });
+  }
+
+  function openForwardModal(message) {
+    openModal({
+      title: 'إعادة توجيه إلى',
+      bodyHtml: `
+        <div class="forward-list">
+          ${conversations.map((conversation) => `
+            <button type="button" class="forward-conversation" data-forward-conversation="${conversation.id}">
+              ${escapeHtml(conversation.title || 'محادثة')}
+            </button>
+          `).join('')}
+        </div>
+      `,
+      onMount: (root, close) => {
+        root.querySelectorAll('[data-forward-conversation]').forEach((button) => {
+          button.addEventListener('click', async () => {
+            await api.post(`/conversation-messages/${message.id}/forward`, {
+              conversation_id: Number(button.dataset.forwardConversation),
+            });
+            showToast('تمت إعادة توجيه الرسالة');
+            close();
+            await loadAll(true);
+            render();
+          });
+        });
+      },
+    });
+  }
+
+  function openDeleteModal(message) {
+    openModal({
+      title: 'حذف الرسالة',
+      bodyHtml: `
+        <div class="delete-message-actions">
+          ${message.sender_id === user.id ? '<button type="button" class="btn btn-danger" data-delete-scope="everyone">حذف للجميع</button>' : ''}
+          <button type="button" class="btn btn-secondary" data-delete-scope="me">حذف من عندي</button>
+        </div>
+      `,
+      onMount: (root, close) => {
+        root.querySelectorAll('[data-delete-scope]').forEach((button) => {
+          button.addEventListener('click', async () => {
+            await api.post(`/conversation-messages/${message.id}/delete`, { scope: button.dataset.deleteScope });
+            close();
+            await loadChat(selectedConversationId);
+            render();
+          });
+        });
+      },
+    });
+  }
+
   function openNotificationSettings() {
     const enabled = new Set(preferences.enabled_categories?.split(',') || []);
     const settings = [
@@ -220,6 +318,18 @@ export async function renderMessagesView(container, ctx) {
             <div class="form-group"><label class="form-label">بداية الهدوء</label><input class="form-control" type="time" name="quiet_from" value="${escapeHtml(preferences.quiet_from || '22:00')}" /></div>
             <div class="form-group"><label class="form-label">نهاية الهدوء</label><input class="form-control" type="time" name="quiet_to" value="${escapeHtml(preferences.quiet_to || '07:00')}" /></div>
           </div>
+          <div class="chat-privacy-settings">
+            <div class="form-group">
+              <label class="form-label">آخر ظهور</label>
+              <select class="form-control" name="privacy_last_seen">
+                <option value="contacts">جهات التواصل فقط</option>
+                <option value="everyone">الجميع</option>
+                <option value="nobody">لا أحد</option>
+              </select>
+            </div>
+            <label class="chat-setting-row"><span class="form-label">مؤشرات القراءة</span><input type="checkbox" name="privacy_read_receipts" checked /></label>
+            <label class="chat-setting-row"><span class="form-label">إشعارات المحادثات</span><input type="checkbox" name="chat_notifications" checked /></label>
+          </div>
           <div class="modal-footer">
             <button type="button" class="btn btn-secondary" id="notif-settings-cancel">إلغاء</button>
             <button type="submit" class="btn btn-primary">${icons.check} حفظ الإعدادات</button>
@@ -237,6 +347,12 @@ export async function renderMessagesView(container, ctx) {
               quiet_from: form.get('quiet_from'),
               quiet_to: form.get('quiet_to'),
               mobile_enabled: preferences.mobile_enabled ?? 1,
+            });
+            await api.put('/chat-privacy', {
+              privacy_last_seen: form.get('privacy_last_seen'),
+              privacy_read_receipts: form.has('privacy_read_receipts'),
+              privacy_who_can_chat: 'role',
+              privacy_group_invites: form.has('chat_notifications') ? 'contacts' : 'nobody',
             });
             showToast('تم حفظ إعدادات الإشعارات');
             close();
@@ -317,7 +433,7 @@ export async function renderMessagesView(container, ctx) {
     const [notificationRows, conversationRows, contactRows, studentRows, preferenceRow, circleRows, messageRows] =
       await Promise.all([
         api.get('/notifications'),
-        api.get('/conversations'),
+        api.get(`/conversations?q=${encodeURIComponent(chatSearch)}&tab=${conversationTab}`),
         api.get('/contacts'),
         api.get('/students'),
         api.get('/notification-preferences'),
@@ -438,10 +554,11 @@ export async function renderMessagesView(container, ctx) {
       return `
         ${dayMarker}
         <div class="chat-message-row ${outgoing ? 'outgoing' : 'incoming'}">
-          <div class="chat-bubble">
+          <div class="chat-bubble ${selectedMessages.has(message.id) ? 'selected' : ''}" data-message-id="${message.id}" data-message-body="${escapeHtml(message.body)}">
             ${!outgoing && selected?.type === 'group' ? `<strong class="chat-sender-name">${escapeHtml(message.sender_name)}</strong>` : ''}
             ${reply}
-            <div class="chat-message-text">${escapeHtml(message.body)}</div>
+            ${message.forwarded ? '<span class="forwarded-label">تمت إعادة التوجيه</span>' : ''}
+            <div class="chat-message-text ${message.deleted_at ? 'deleted' : ''}">${message.deleted_at ? 'تم حذف هذه الرسالة' : escapeHtml(message.body)}</div>
             <div class="chat-message-meta">
               <time>${formatTime(message.created_at)}</time>
               ${outgoing ? `<span class="chat-status ${message.read_at ? 'read' : ''}" title="${message.read_at ? 'تمت القراءة' : message.delivered_at ? 'تم الاستلام' : 'تم الإرسال'}">${messageStatus(message)}</span>` : ''}
@@ -453,6 +570,15 @@ export async function renderMessagesView(container, ctx) {
     }).join('');
 
     return `
+      <div class="chat-tabs" role="tablist">
+        ${[
+          ['all','الكل'],
+          ['unread','غير المقروءة'],
+          ['favorite','المفضلة'],
+          ['groups','المجموعات'],
+          ['archived','المؤرشفة'],
+        ].map(([tab,label]) => `<button type="button" class="${conversationTab === tab ? 'active' : ''}" data-conversation-tab="${tab}">${label}</button>`).join('')}
+      </div>
       <div class="chat-shell">
         <aside class="chat-sidebar">
           <div class="chat-search">
@@ -484,13 +610,15 @@ export async function renderMessagesView(container, ctx) {
           ${selected ? `
             <header class="chat-panel-header">
               <div class="chat-avatar small">${escapeHtml(initials(selected.title))}</div>
-              <div class="chat-panel-person">
+              <button type="button" class="chat-panel-person" id="chat-info-btn">
                 <strong>${escapeHtml(selected.title || 'محادثة خاصة')}</strong>
                 <span>${selected.type === 'group' ? 'محادثة جماعية للحلقة' : typingUsers.length ? `${escapeHtml(typingUsers.map((person) => person.name).join('، '))} يكتب الآن…` : 'متصل في سجل المحادثات'}</span>
-              </div>
+              </button>
               <label class="chat-message-search">${icons.search || icons.message}<input type="search" id="message-search-input" value="${escapeHtml(messageSearch)}" placeholder="بحث في المحادثة" /></label>
               <button type="button" class="icon-btn" id="mute-chat-btn" title="${selected.is_muted ? 'إلغاء كتم المحادثة' : 'كتم المحادثة'}">${selected.is_muted ? '🔕' : '🔔'}</button>
               <button type="button" class="icon-btn" id="pin-chat-btn" title="${selected.is_pinned ? 'إلغاء التثبيت' : 'تثبيت المحادثة'}">📌</button>
+              <button type="button" class="icon-btn" id="favorite-chat-btn" title="${selected.is_favorite ? 'إزالة من المفضلة' : 'إضافة للمفضلة'}">${selected.is_favorite ? '★' : '☆'}</button>
+              <button type="button" class="icon-btn" id="archive-chat-btn" title="${selected.is_archived ? 'إلغاء الأرشفة' : 'أرشفة المحادثة'}">${selected.is_archived ? '♲' : '▣'}</button>
             </header>
             <div class="chat-messages" id="chat-messages">
               ${loadingChat ? '<div class="chat-loading">جارِ تحميل المحادثة…</div>' : messageMarkup || '<div class="empty-state chat-empty"><h4>لا توجد رسائل بعد</h4><p>اكتب أول رسالة لبدء المحادثة.</p></div>'}
@@ -514,6 +642,67 @@ export async function renderMessagesView(container, ctx) {
   }
 
   function bind() {
+    container.querySelector('#chat-info-btn')?.addEventListener('click', async () => {
+      const selected = conversations.find((item) => item.id === selectedConversationId);
+      if (!selected) return;
+      if (selected.type === 'direct' && selected.other_user?.id) {
+        try {
+          const profile = await api.get(`/chat-profile/${selected.other_user.id}`);
+          openModal({
+            title: 'معلومات المحادثة',
+            bodyHtml: `
+              <div class="chat-profile-card">
+                <div class="chat-profile-avatar">${escapeHtml(initials(profile.name))}</div>
+                <strong>${escapeHtml(profile.name)}</strong>
+                <span>${escapeHtml(profile.role === 'teacher' ? 'معلم / محفظ' : profile.role === 'parent' ? 'ولي أمر' : profile.role === 'student' ? 'طالب' : 'إدارة')}</span>
+                ${profile.circle ? `<small>الحلقة: ${escapeHtml(profile.circle.name)}</small>` : ''}
+                ${profile.phone ? `<small>الاتصال: ${escapeHtml(profile.phone)}</small>` : ''}
+              </div>
+            `,
+          });
+        } catch (error) {
+          showToast(error.message, 'error');
+        }
+      }
+    });
+    const thread = container.querySelector('#chat-messages');
+    thread?.addEventListener('scroll', async () => {
+      if (thread.scrollTop > 20 || !messages.length || !selectedConversationId) return;
+      const oldest = messages.find((item) => !String(item.id).startsWith('pending-'));
+      if (!oldest) return;
+      try {
+        const data = await api.get(`/conversations/${selectedConversationId}/messages?before_id=${oldest.id}&limit=30`);
+        if (data.messages?.length) {
+          const oldHeight = thread.scrollHeight;
+          messages = [...data.messages, ...messages];
+          render();
+          requestAnimationFrame(() => {
+            const newThread = container.querySelector('#chat-messages');
+            if (newThread) newThread.scrollTop = newThread.scrollHeight - oldHeight;
+          });
+        }
+      } catch {}
+    }, { passive: true });
+    container.querySelectorAll('.chat-bubble').forEach((bubble) => {
+      bubble.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        openMessageMenu(Number(bubble.dataset.messageId));
+      });
+      let longPressTimer = null;
+      bubble.addEventListener('pointerdown', () => {
+        longPressTimer = window.setTimeout(() => openMessageMenu(Number(bubble.dataset.messageId)), 650);
+      });
+      bubble.addEventListener('pointerup', () => window.clearTimeout(longPressTimer));
+      bubble.addEventListener('pointerleave', () => window.clearTimeout(longPressTimer));
+    });
+    container.querySelectorAll('[data-conversation-tab]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        conversationTab = button.dataset.conversationTab;
+        selectedConversationId = null;
+        await loadAll(false);
+        render();
+      });
+    });
     container.querySelectorAll('[data-main-tab]').forEach((button) => {
       button.addEventListener('click', () => {
         activeTab = button.dataset.mainTab;
@@ -606,6 +795,22 @@ export async function renderMessagesView(container, ctx) {
       await api.put(`/conversations/${selectedConversationId}/preferences`, { pinned: !selected.is_pinned });
       await loadAll(false);
       render();
+    });
+    container.querySelector('#favorite-chat-btn')?.addEventListener('click', async () => {
+      const selected = conversations.find((item) => item.id === selectedConversationId);
+      if (!selected) return;
+      await api.put(`/conversations/${selectedConversationId}/preferences`, { favorite: !selected.is_favorite });
+      await loadAll(false);
+      render();
+    });
+    container.querySelector('#archive-chat-btn')?.addEventListener('click', async () => {
+      const selected = conversations.find((item) => item.id === selectedConversationId);
+      if (!selected) return;
+      await api.put(`/conversations/${selectedConversationId}/preferences`, { archived: !selected.is_archived });
+      selectedConversationId = null;
+      await loadAll(false);
+      render();
+      showToast(selected.is_archived ? 'تمت إلغاء الأرشفة' : 'تمت أرشفة المحادثة');
     });
   }
 
