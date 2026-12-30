@@ -201,6 +201,24 @@ function initSchema() {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS notification_preferences (
+      user_id INTEGER PRIMARY KEY,
+      enabled_categories TEXT NOT NULL DEFAULT 'attendance,recitation,review,exam,certificate,message,plan,activity,report,admin,general',
+      quiet_from TEXT DEFAULT '22:00',
+      quiet_to TEXT DEFAULT '07:00',
+      mobile_enabled INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS notification_dispatches (
+      user_id INTEGER NOT NULL,
+      dedupe_key TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (user_id, dedupe_key),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS schedule_plans (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       kind TEXT NOT NULL CHECK(kind IN ('lesson', 'activity')),
@@ -222,13 +240,87 @@ function initSchema() {
   ['hifz', 'tilawah', 'ahkam', 'discipline']
     .filter((name) => !columns.includes(name))
     .forEach((name) => db.exec(`ALTER TABLE exam_results ADD COLUMN ${name} REAL`));
+
+  const notificationColumns = db.prepare(`PRAGMA table_info(notifications)`).all().map((c) => c.name);
+  if (!notificationColumns.includes('send_at')) {
+    db.exec(`ALTER TABLE notifications ADD COLUMN send_at TEXT NOT NULL DEFAULT (datetime('now'))`);
+  }
+  if (!notificationColumns.includes('source_type')) {
+    db.exec(`ALTER TABLE notifications ADD COLUMN source_type TEXT DEFAULT ''`);
+  }
+  if (!notificationColumns.includes('source_id')) {
+    db.exec(`ALTER TABLE notifications ADD COLUMN source_id INTEGER`);
+  }
 }
 
-function createNotification(userId, title, body, category = 'general') {
+function isCategoryEnabled(userId, category) {
+  const pref = db
+    .prepare(`SELECT enabled_categories FROM notification_preferences WHERE user_id = ?`)
+    .get(userId);
+  if (!pref) return true;
+  return String(pref.enabled_categories)
+    .split(',')
+    .map((v) => v.trim())
+    .includes(category);
+}
+
+function getDeferredSendAt(userId) {
+  const pref = db
+    .prepare(`SELECT quiet_from, quiet_to FROM notification_preferences WHERE user_id = ?`)
+    .get(userId);
+  if (!pref) return null;
+  const now = new Date();
+  const hhmm = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const current = hhmm(now);
+  const from = pref.quiet_from || '22:00';
+  const to = pref.quiet_to || '07:00';
+  const inQuiet = from <= to
+    ? current >= from && current <= to
+    : current >= from || current <= to;
+  if (!inQuiet) return null;
+
+  const [hours, minutes] = String(to).split(':').map(Number);
+  const deferred = new Date(now);
+  if (from > to && current >= from) deferred.setDate(deferred.getDate() + 1);
+  else if (from <= to && current <= to) {
+    // same quiet window
+  }
+  deferred.setHours(hours || 0, minutes || 0, 0, 0);
+  return deferred.toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function createNotification(userId, title, body, category = 'general', options = {}) {
   if (!userId) return;
+  if (!isCategoryEnabled(userId, category)) return;
+
+  const dedupeKey = options.dedupeKey ? String(options.dedupeKey) : '';
+  if (dedupeKey) {
+    const exists = db
+      .prepare(`SELECT 1 FROM notification_dispatches WHERE user_id = ? AND dedupe_key = ?`)
+      .get(userId, dedupeKey);
+    if (exists) return;
+  }
+
+  const sendAt = options.sendAt ? String(options.sendAt) : getDeferredSendAt(userId);
   db.prepare(
-    `INSERT INTO notifications (user_id, title, body, category) VALUES (?, ?, ?, ?)`
-  ).run(userId, title, body, category);
+    `INSERT INTO notifications
+       (user_id, title, body, category, send_at, source_type, source_id)
+     VALUES (?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?)`
+  ).run(
+    userId,
+    title,
+    body,
+    category,
+    sendAt,
+    options.sourceType || '',
+    options.sourceId ? Number(options.sourceId) : null
+  );
+
+  if (dedupeKey) {
+    db.prepare(
+      `INSERT OR IGNORE INTO notification_dispatches (user_id, dedupe_key) VALUES (?, ?)`
+    ).run(userId, dedupeKey);
+  }
 }
 
 initSchema();

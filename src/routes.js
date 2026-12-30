@@ -54,11 +54,25 @@ function inClause(ids) {
 
 function notifyStudentAndParent(studentId, title, body, category) {
   const student = db
-    .prepare(`SELECT user_id, parent_id FROM students WHERE id = ?`)
+    .prepare(`SELECT full_name, user_id, parent_id FROM students WHERE id = ?`)
     .get(studentId);
   if (!student) return;
   if (student.user_id) createNotification(student.user_id, title, body, category);
   if (student.parent_id) createNotification(student.parent_id, title, body, category);
+}
+
+function notifyStudent(studentId, title, body, category, options = {}) {
+  const student = db
+    .prepare(`SELECT full_name, user_id FROM students WHERE id = ?`)
+    .get(studentId);
+  if (student?.user_id) createNotification(student.user_id, title, body, category, options);
+}
+
+function notifyParent(studentId, title, body, category, options = {}) {
+  const student = db
+    .prepare(`SELECT full_name, parent_id FROM students WHERE id = ?`)
+    .get(studentId);
+  if (student?.parent_id) createNotification(student.parent_id, title, body, category, options);
 }
 
 // ==========================================
@@ -605,10 +619,58 @@ router.post('/attendance/bulk', requireAuth, requireRole('teacher'), (req, res) 
 
     if (rec.status === 'present') {
       db.prepare(`UPDATE students SET points = points + 2 WHERE id = ?`).run(student.id);
-    } else if (rec.status === 'absent' || rec.status === 'late') {
-      const notifTitle = rec.status === 'absent' ? 'تنبيه غياب طالب' : 'تنبيه تأخر طالب';
-      const notifBody = `سُجِّل الطالب ${student.full_name} بحالة (${statusLabels[rec.status]}) بتاريخ ${targetDate}${rec.note ? ` — ${rec.note}` : ''}.`;
-      if (student.parent_id) createNotification(student.parent_id, notifTitle, notifBody, 'attendance');
+      notifyParent(
+        student.id,
+        `حضر ابنك ${student.full_name} اليوم`,
+        `تم تسجيل حضور ${student.full_name} في الحلقة بتاريخ ${targetDate}.`,
+        'attendance',
+        { dedupeKey: `${student.id}:attendance:present:${targetDate}` }
+      );
+      notifyStudent(
+        student.id,
+        'حافظت على انتظامك في الحضور',
+        `بارك الله فيك، تم تسجيل حضورك في الحلقة بتاريخ ${targetDate}.`,
+        'attendance',
+        { dedupeKey: `${student.id}:attendance:student-present:${targetDate}` }
+      );
+    } else if (rec.status === 'absent') {
+      notifyParent(
+        student.id,
+        `نحيطك علماً بأن ابنك ${student.full_name} غائب اليوم`,
+        `تم تسجيل غياب ${student.full_name} بتاريخ ${targetDate}.${rec.note ? ` الملاحظة: ${rec.note}` : ''}`,
+        'attendance',
+        { dedupeKey: `${student.id}:attendance:absent:${targetDate}` }
+      );
+      notifyStudent(
+        student.id,
+        'تنبيه غياب من الحلقة',
+        `تم تسجيل غيابك بتاريخ ${targetDate}. يرجى الالتزام بالحضور في المواعيد القادمة.`,
+        'attendance',
+        { dedupeKey: `${student.id}:attendance:student-absent:${targetDate}` }
+      );
+    } else if (rec.status === 'late') {
+      notifyParent(
+        student.id,
+        `حضر ابنك ${student.full_name} متأخراً`,
+        `تم تسجيل تأخر ${student.full_name} عن موعد الحلقة بتاريخ ${targetDate}.${rec.note ? ` الملاحظة: ${rec.note}` : ''}`,
+        'attendance',
+        { dedupeKey: `${student.id}:attendance:late:${targetDate}` }
+      );
+      notifyStudent(
+        student.id,
+        'تم تسجيل تأخر حضورك',
+        `تم تسجيل حضورك متأخراً بتاريخ ${targetDate}. احرص على الوصول في الوقت المحدد.`,
+        'attendance',
+        { dedupeKey: `${student.id}:attendance:student-late:${targetDate}` }
+      );
+    } else if (rec.status === 'excused') {
+      notifyParent(
+        student.id,
+        `تم تسجيل استئذان ابنك ${student.full_name}`,
+        `تم تسجيل استئذان ${student.full_name} بتاريخ ${targetDate}.${rec.note ? ` سبب الاستئذان: ${rec.note}` : ''}`,
+        'attendance',
+        { dedupeKey: `${student.id}:attendance:excused:${targetDate}` }
+      );
     }
   });
 
@@ -753,12 +815,50 @@ router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
     good: 'جيد',
     needs_review: 'يحتاج إعادة',
   };
-  notifyStudentAndParent(
-    student.id,
-    `تم تسجيل ${typeLabels[validType]} لـ ${student.full_name}`,
-    `${surah_name} (${ayah_from}-${ayah_to}) بتقدير ${gradeLabels[validGrade]} (${score ?? 95}%).`,
-    'recitation'
-  );
+  const dedupeDateKey = `${student.id}:${validType}:${recDate}:${ayah_from}-${ayah_to}`;
+  if (validType === 'hifz') {
+    const completed = validGrade === 'excellent' || validGrade === 'very_good';
+    notifyStudent(
+      student.id,
+      completed ? 'أحسنت! سمّعت مقدارك اليومي، استمر' : 'يوجد تسميع يحتاج إلى مزيد من المراجعة',
+      `${surah_name} (${ayah_from}-${ayah_to}) بتقدير ${gradeLabels[validGrade]} (${score ?? 95}%).`,
+      'recitation',
+      { dedupeKey: `${dedupeDateKey}:student` }
+    );
+    notifyParent(
+      student.id,
+      completed ? `أحسنت! أتمّ ابنك ${student.full_name} التسميع اليوم` : `لم يكتمل تسميع المقدار المحدد لابنك ${student.full_name}`,
+      `${surah_name} (${ayah_from}-${ayah_to}) بتقدير ${gradeLabels[validGrade]} (${score ?? 95}%).`,
+      'recitation',
+      { dedupeKey: `${dedupeDateKey}:parent` }
+    );
+  } else if (validType === 'revision_near' || validType === 'revision_far') {
+    notifyStudent(
+      student.id,
+      validGrade === 'excellent' || validGrade === 'very_good'
+        ? 'ممتاز! أتممت مراجعتك اليومية'
+        : 'لم تُكمل مراجعتك اليومية',
+      `${surah_name} (${ayah_from}-${ayah_to}) — التقدير: ${gradeLabels[validGrade]}.`,
+      'review',
+      { dedupeKey: `${dedupeDateKey}:student` }
+    );
+    notifyParent(
+      student.id,
+      validGrade === 'excellent' || validGrade === 'very_good'
+        ? `أتمّ ابنك ${student.full_name} المراجعة بنجاح`
+        : `يحتاج ابنك ${student.full_name} إلى مزيد من الاهتمام بالمراجعة`,
+      `${surah_name} (${ayah_from}-${ayah_to}) — التقدير: ${gradeLabels[validGrade]}.`,
+      'review',
+      { dedupeKey: `${dedupeDateKey}:parent` }
+    );
+  } else {
+    notifyStudentAndParent(
+      student.id,
+      `تم تسجيل تلاوة لـ ${student.full_name}`,
+      `${surah_name} (${ayah_from}-${ayah_to}) بتقدير ${gradeLabels[validGrade]} (${score ?? 95}%).`,
+      'recitation'
+    );
+  }
 
   const created = db
     .prepare(
@@ -861,7 +961,25 @@ router.put('/plans/:id', requireAuth, (req, res) => {
     b.end_date ?? existing.end_date,
     req.params.id
   );
-  res.json(db.prepare(`SELECT * FROM plans WHERE id = ?`).get(req.params.id));
+  const updated = db.prepare(`SELECT * FROM plans WHERE id = ?`).get(req.params.id);
+  if (pct >= 100 && existing.progress_percent < 100) {
+    const student = db.prepare(`SELECT full_name FROM students WHERE id = ?`).get(existing.student_id);
+    notifyStudent(
+      existing.student_id,
+      'أكملت هدفك الشهري، مبارك لك هذا الإنجاز',
+      `تم إكمال خطة «${b.title ?? existing.title}» بنجاح.`,
+      'plan',
+      { dedupeKey: `plan:completed:${existing.id}:student` }
+    );
+    notifyParent(
+      existing.student_id,
+      `أتمّ ابنك ${student?.full_name || ''} المقدار المحدد في خطة الحفظ`,
+      `تم إكمال خطة «${b.title ?? existing.title}» بنجاح.`,
+      'plan',
+      { dedupeKey: `plan:completed:${existing.id}:parent` }
+    );
+  }
+  res.json(updated);
 });
 
 router.delete('/plans/:id', requireAuth, requireRole('teacher'), (req, res) => {
@@ -921,7 +1039,27 @@ router.post('/schedule-plans', requireAuth, requireRole('teacher'), (req, res) =
   const result = db
     .prepare(`INSERT INTO schedule_plans (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
     .run(...Object.values(plan));
-  res.status(201).json({ id: Number(result.lastInsertRowid), ...plan });
+  const createdId = Number(result.lastInsertRowid);
+  const students = plan.circle_id
+    ? db.prepare(`SELECT id FROM students WHERE circle_id = ?`).all(plan.circle_id)
+    : db.prepare(`SELECT id FROM students`).all();
+  students.forEach((student) => {
+    notifyStudent(
+      student.id,
+      plan.kind === 'lesson' ? 'لديك درس جديد ضمن خطة الحلقة' : 'نذكرك بموعد النشاط القادم',
+      `${plan.title} — الموعد: ${plan.date}، المكان: ${plan.place}.`,
+      'activity',
+      { dedupeKey: `schedule:${createdId}:student:${student.id}`, sourceType: 'schedule', sourceId: createdId }
+    );
+    notifyParent(
+      student.id,
+      plan.kind === 'lesson' ? 'تم تحديد موعد درس جديد لابنكم' : 'نحيطكم علماً بوجود نشاط قادم للحلقة',
+      `${plan.title} — الموعد: ${plan.date}، المكان: ${plan.place}.`,
+      'activity',
+      { dedupeKey: `schedule:${createdId}:parent:${student.id}`, sourceType: 'schedule', sourceId: createdId }
+    );
+  });
+  res.status(201).json({ id: createdId, ...plan });
 });
 
 router.put('/schedule-plans/:id', requireAuth, requireRole('teacher'), (req, res) => {
@@ -934,6 +1072,25 @@ router.put('/schedule-plans/:id', requireAuth, requireRole('teacher'), (req, res
     ...Object.values(plan),
     existing.id
   );
+  const students = plan.circle_id
+    ? db.prepare(`SELECT id FROM students WHERE circle_id = ?`).all(plan.circle_id)
+    : db.prepare(`SELECT id FROM students`).all();
+  students.forEach((student) => {
+    notifyStudent(
+      student.id,
+      'تم تحديث جدول الدروس والأنشطة',
+      `${plan.title} — الموعد الجديد: ${plan.date}، المكان: ${plan.place}.`,
+      'activity',
+      { dedupeKey: `schedule:${existing.id}:update:${plan.date}:${plan.place}:student:${student.id}` }
+    );
+    notifyParent(
+      student.id,
+      'تم تحديث خطة الدروس والأنشطة',
+      `${plan.title} — الموعد الجديد: ${plan.date}، المكان: ${plan.place}.`,
+      'activity',
+      { dedupeKey: `schedule:${existing.id}:update:${plan.date}:${plan.place}:parent:${student.id}` }
+    );
+  });
   res.json({ id: existing.id, ...plan });
 });
 
@@ -1313,6 +1470,23 @@ router.put('/monthly-report', requireAuth, requireRole('teacher'), (req, res) =>
     `INSERT INTO monthly_reports (circle_id, month, data) VALUES (?, ?, ?)
      ON CONFLICT(circle_id, month) DO UPDATE SET data = excluded.data, updated_at = datetime('now')`
   ).run(Number(circle_id), month, JSON.stringify(data));
+  const students = db.prepare(`SELECT id FROM students WHERE circle_id = ?`).all(Number(circle_id));
+  students.forEach((student) => {
+    notifyStudent(
+      student.id,
+      'تم تحديث مستوى تقدمك للشهر',
+      `تم إصدار تحديث تقرير شهر ${month}. يمكنك الاطلاع على مستوى الحفظ والمراجعة والالتزام.`,
+      'report',
+      { dedupeKey: `monthly:${circle_id}:${month}:student:${student.id}` }
+    );
+    notifyParent(
+      student.id,
+      'تم إصدار التقرير الشهري الخاص بابنكم',
+      `تم إصدار تقرير شهر ${month}، ويمكنكم الاطلاع على مستوى ابنكم خلال الشهر.`,
+      'report',
+      { dedupeKey: `monthly:${circle_id}:${month}:parent:${student.id}` }
+    );
+  });
   res.json({ ok: true });
 });
 
@@ -1390,9 +1564,117 @@ router.post('/messages/:id/read', requireAuth, (req, res) => {
 
 router.get('/notifications', requireAuth, (req, res) => {
   const rows = db
-    .prepare(`SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 50`)
+    .prepare(
+      `SELECT * FROM notifications
+       WHERE user_id = ? AND send_at <= datetime('now')
+       ORDER BY created_at DESC, id DESC LIMIT 100`
+    )
     .all(req.user.id);
   res.json(rows);
+});
+
+router.get('/notification-preferences', requireAuth, (req, res) => {
+  const pref = db
+    .prepare(`SELECT * FROM notification_preferences WHERE user_id = ?`)
+    .get(req.user.id);
+  res.json(
+    pref || {
+      user_id: req.user.id,
+      enabled_categories: 'attendance,recitation,review,exam,certificate,message,plan,activity,report,admin,general',
+      quiet_from: '22:00',
+      quiet_to: '07:00',
+      mobile_enabled: 1,
+    }
+  );
+});
+
+router.put('/notification-preferences', requireAuth, (req, res) => {
+  const {
+    enabled_categories,
+    quiet_from,
+    quiet_to,
+    mobile_enabled,
+  } = req.body || {};
+  const categories = Array.isArray(enabled_categories)
+    ? enabled_categories.join(',')
+    : String(enabled_categories || 'attendance,recitation,review,exam,certificate,message,plan,activity,report,admin,general');
+  db.prepare(
+    `INSERT INTO notification_preferences
+       (user_id, enabled_categories, quiet_from, quiet_to, mobile_enabled)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       enabled_categories = excluded.enabled_categories,
+       quiet_from = excluded.quiet_from,
+       quiet_to = excluded.quiet_to,
+       mobile_enabled = excluded.mobile_enabled,
+       updated_at = datetime('now')`
+  ).run(
+    req.user.id,
+    categories,
+    String(quiet_from || '22:00'),
+    String(quiet_to || '07:00'),
+    mobile_enabled === false ? 0 : 1
+  );
+  res.json({ ok: true });
+});
+
+router.post('/notifications/send', requireAuth, requireRole('teacher'), (req, res) => {
+  const { audience, student_id, circle_id, title, body, category, send_at } = req.body || {};
+  if (!title || !body) {
+    return res.status(400).json({ error: 'يرجى كتابة عنوان الإشعار ونصه' });
+  }
+
+  const validCategory = ['attendance', 'recitation', 'review', 'exam', 'certificate', 'message', 'plan', 'activity', 'report', 'admin', 'general'].includes(category)
+    ? category
+    : 'admin';
+
+  let sendAt = null;
+  if (send_at) {
+    const date = new Date(send_at);
+    if (Number.isNaN(date.getTime())) {
+      return res.status(400).json({ error: 'وقت الجدولة غير صحيح' });
+    }
+    sendAt = date.toISOString().replace('T', ' ').slice(0, 19);
+  }
+
+  const targets = new Set();
+  if (audience === 'student' && student_id) {
+    const student = db.prepare(`SELECT user_id FROM students WHERE id = ?`).get(Number(student_id));
+    if (student?.user_id) targets.add(student.user_id);
+  } else if (audience === 'parent' && student_id) {
+    const student = db.prepare(`SELECT parent_id FROM students WHERE id = ?`).get(Number(student_id));
+    if (student?.parent_id) targets.add(student.parent_id);
+  } else if (audience === 'circle_students' && circle_id) {
+    db.prepare(`SELECT user_id FROM students WHERE circle_id = ? AND user_id IS NOT NULL`)
+      .all(Number(circle_id))
+      .forEach((row) => targets.add(row.user_id));
+  } else if (audience === 'circle_parents' && circle_id) {
+    db.prepare(`SELECT parent_id FROM students WHERE circle_id = ? AND parent_id IS NOT NULL`)
+      .all(Number(circle_id))
+      .forEach((row) => targets.add(row.parent_id));
+  } else if (audience === 'general') {
+    db.prepare(`SELECT id FROM users`).all().forEach((row) => targets.add(row.id));
+  } else {
+    return res.status(400).json({ error: 'يرجى تحديد مستلمي الإشعار بشكل صحيح' });
+  }
+
+  targets.forEach((userId) => {
+    createNotification(
+      userId,
+      String(title).trim(),
+      String(body).trim(),
+      validCategory,
+      {
+        sendAt,
+        sourceType: 'admin',
+        dedupeKey: sendAt
+          ? `admin:${req.user.id}:${sendAt}:${audience}:${student_id || circle_id || 'all'}:${String(title)}`
+          : `admin:${Date.now()}:${userId}:${String(title)}`,
+      }
+    );
+  });
+
+  res.status(201).json({ ok: true, recipients: targets.size, scheduled: Boolean(sendAt) });
 });
 
 router.post('/notifications/read-all', requireAuth, (req, res) => {

@@ -4,13 +4,16 @@ import { escapeHtml, formatDateAr, icons, openModal, showToast } from '../ui.js'
 export async function renderMessagesView(container, ctx) {
   const { user, initialTab, updateBadges } = ctx;
   let activeTab = initialTab || 'notifications';
+  let notificationCategory = 'all';
 
   async function loadAll() {
-    const [notifications, messages, contacts, students] = await Promise.all([
+    const [notifications, messages, contacts, students, preferences, circles] = await Promise.all([
       api.get('/notifications'),
       api.get('/messages'),
       api.get('/contacts'),
       api.get('/students'),
+      api.get('/notification-preferences'),
+      api.get('/circles'),
     ]);
 
     const unreadN = notifications.filter((n) => !n.is_read).length;
@@ -79,10 +82,14 @@ export async function renderMessagesView(container, ctx) {
     const catLabel = {
       attendance: { label: 'حضور', badge: 'badge-warning' },
       recitation: { label: 'تسميع', badge: 'badge-emerald' },
+      review: { label: 'مراجعة', badge: 'badge-info' },
       exam: { label: 'اختبار', badge: 'badge-gold' },
       certificate: { label: 'شهادة', badge: 'badge-success' },
       message: { label: 'رسالة', badge: 'badge-info' },
       plan: { label: 'خطة', badge: 'badge-neutral' },
+      activity: { label: 'درس ونشاط', badge: 'badge-gold' },
+      report: { label: 'تقرير', badge: 'badge-success' },
+      admin: { label: 'إداري', badge: 'badge-neutral' },
       general: { label: 'عام', badge: 'badge-neutral' },
     };
 
@@ -98,6 +105,8 @@ export async function renderMessagesView(container, ctx) {
               ? `<button type="button" class="btn btn-secondary btn-sm" id="read-all-notifs">تحديد الكل كمقروء</button>`
               : ''
           }
+          ${activeTab === 'notifications' ? `<button type="button" class="btn btn-secondary btn-sm" id="notification-settings-btn">${icons.bell} إعدادات الإشعارات</button>` : ''}
+          ${activeTab === 'notifications' && user.role === 'teacher' ? `<button type="button" class="btn btn-primary btn-sm" id="send-notification-btn">${icons.send} إنشاء إشعار</button>` : ''}
           <button type="button" class="btn btn-primary btn-sm" id="compose-msg-btn">${icons.send} رسالة جديدة</button>
         </div>
       </div>
@@ -115,10 +124,24 @@ export async function renderMessagesView(container, ctx) {
         activeTab === 'notifications'
           ? `
           <div class="card">
+            <div style="display:flex; gap:6px; flex-wrap:wrap; padding:10px 12px 4px;">
+              ${[
+                ['all', 'الكل'],
+                ['attendance', 'الحضور'],
+                ['recitation', 'الحفظ والتسميع'],
+                ['review', 'المراجعة'],
+                ['exam', 'الاختبارات'],
+                ['activity', 'الدروس والأنشطة'],
+                ['plan', 'الخطط'],
+                ['report', 'التقارير'],
+                ['admin', 'الإدارية'],
+              ].map(([value, label]) => `<button type="button" class="btn ${notificationCategory === value ? 'btn-primary' : 'btn-secondary'} btn-sm" data-notification-category="${value}">${label}</button>`).join('')}
+            </div>
             ${
-              notifications.length
+              notifications.filter((n) => notificationCategory === 'all' || n.category === notificationCategory).length
                 ? `<div class="item-list">
                   ${notifications
+                    .filter((n) => notificationCategory === 'all' || n.category === notificationCategory)
                     .map((n) => {
                       const cat = catLabel[n.category] || catLabel.general;
                       return `
@@ -193,6 +216,155 @@ export async function renderMessagesView(container, ctx) {
       btn.addEventListener('click', () => {
         activeTab = btn.dataset.msgTab;
         loadAll();
+      });
+    });
+
+    container.querySelectorAll('[data-notification-category]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        notificationCategory = btn.dataset.notificationCategory;
+        loadAll();
+      });
+    });
+
+    container.querySelector('#notification-settings-btn')?.addEventListener('click', () => {
+      const enabled = new Set(preferences.enabled_categories?.split(',') || []);
+      const settings = [
+        ['attendance', 'الحضور والانضباط'],
+        ['recitation', 'الحفظ والتسميع'],
+        ['review', 'المراجعة'],
+        ['exam', 'الاختبارات والنتائج'],
+        ['activity', 'الدروس والأنشطة'],
+        ['report', 'التقارير'],
+        ['plan', 'الخطط والتقدم'],
+        ['admin', 'الإشعارات الإدارية'],
+      ];
+      openModal({
+        title: 'إعدادات الإشعارات',
+        bodyHtml: `
+          <form id="notification-settings-form">
+            ${settings.map(([key, label]) => `
+              <label class="form-group" style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+                <span class="form-label" style="margin:0;">${label}</span>
+                <input type="checkbox" name="enabled_categories" value="${key}" ${enabled.has(key) ? 'checked' : ''} />
+              </label>
+            `).join('')}
+            <div class="form-grid">
+              <div class="form-group"><label class="form-label">بداية الهدوء</label><input class="form-control" type="time" name="quiet_from" value="${escapeHtml(preferences.quiet_from || '22:00')}" /></div>
+              <div class="form-group"><label class="form-label">نهاية الهدوء</label><input class="form-control" type="time" name="quiet_to" value="${escapeHtml(preferences.quiet_to || '07:00')}" /></div>
+            </div>
+            <label class="form-group" style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+              <span class="form-label" style="margin:0;">إشعارات الهاتف</span>
+              <input type="checkbox" name="mobile_enabled" ${Number(preferences.mobile_enabled) ? 'checked' : ''} />
+            </label>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-secondary" id="notif-settings-cancel">إلغاء</button>
+              <button type="submit" class="btn btn-primary">${icons.check} حفظ الإعدادات</button>
+            </div>
+          </form>
+        `,
+        onMount: (root, close) => {
+          root.querySelector('#notif-settings-cancel')?.addEventListener('click', close);
+          root.querySelector('#notification-settings-form')?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const fd = new FormData(e.target);
+            const payload = {
+              enabled_categories: fd.getAll('enabled_categories'),
+              quiet_from: fd.get('quiet_from'),
+              quiet_to: fd.get('quiet_to'),
+              mobile_enabled: fd.has('mobile_enabled'),
+            };
+            try {
+              await api.put('/notification-preferences', payload);
+              if (payload.mobile_enabled && 'Notification' in window && Notification.permission === 'default') {
+                Notification.requestPermission().catch?.(() => {});
+              }
+              showToast('تم حفظ إعدادات الإشعارات');
+              close();
+              loadAll();
+            } catch (err) {
+              showToast(err.message, 'error');
+            }
+          });
+        },
+      });
+    });
+
+    container.querySelector('#send-notification-btn')?.addEventListener('click', () => {
+      openModal({
+        title: 'إنشاء وإرسال إشعار',
+        size: 'lg',
+        bodyHtml: `
+          <form id="send-notification-form">
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="form-label">المستلمون</label>
+                <select class="form-control" name="audience" id="notif-audience" required>
+                  <option value="student">طالب محدد</option>
+                  <option value="parent">ولي أمر طالب محدد</option>
+                  <option value="circle_students">جميع طلاب حلقة</option>
+                  <option value="circle_parents">جميع أولياء أمور حلقة</option>
+                  <option value="general">إعلان عام</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">نوع الإشعار</label>
+                <select class="form-control" name="category">
+                  <option value="attendance">الحضور والانضباط</option>
+                  <option value="recitation">الحفظ والتسميع</option>
+                  <option value="review">المراجعة</option>
+                  <option value="exam">الاختبارات والنتائج</option>
+                  <option value="activity">الدروس والأنشطة</option>
+                  <option value="report">التقارير</option>
+                  <option value="admin">إداري</option>
+                </select>
+              </div>
+              <div class="form-group full" id="notif-student-group">
+                <label class="form-label">الطالب</label>
+                <select class="form-control" name="student_id">
+                  ${students.map((s) => `<option value="${s.id}">${escapeHtml(s.full_name)}</option>`).join('')}
+                </select>
+              </div>
+              <div class="form-group full" id="notif-circle-group" style="display:none;">
+                <label class="form-label">الحلقة</label>
+                <select class="form-control" name="circle_id">
+                  ${circles.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('')}
+                </select>
+              </div>
+              <div class="form-group full"><label class="form-label">عنوان الإشعار</label><input class="form-control" name="title" required placeholder="مثال: تذكير بموعد الاختبار" /></div>
+              <div class="form-group full"><label class="form-label">نص الإشعار</label><textarea class="form-control" name="body" rows="4" required placeholder="اكتب تفاصيل الإشعار..."></textarea></div>
+              <div class="form-group full"><label class="form-label">جدولة الإرسال (اختياري)</label><input class="form-control" type="datetime-local" name="send_at" /></div>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-secondary" id="send-notif-cancel">إلغاء</button>
+              <button type="submit" class="btn btn-primary">${icons.send} إرسال الإشعار</button>
+            </div>
+          </form>
+        `,
+        onMount: (root, close) => {
+          const audience = root.querySelector('#notif-audience');
+          const studentGroup = root.querySelector('#notif-student-group');
+          const circleGroup = root.querySelector('#notif-circle-group');
+          const updateAudience = () => {
+            const value = audience.value;
+            studentGroup.style.display = value === 'student' || value === 'parent' ? '' : 'none';
+            circleGroup.style.display = value === 'circle_students' || value === 'circle_parents' ? '' : 'none';
+          };
+          audience.addEventListener('change', updateAudience);
+          updateAudience();
+          root.querySelector('#send-notif-cancel')?.addEventListener('click', close);
+          root.querySelector('#send-notification-form')?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const payload = Object.fromEntries(new FormData(e.target).entries());
+            try {
+              const result = await api.post('/notifications/send', payload);
+              showToast(result.scheduled ? 'تم جدولة الإشعار بنجاح' : `تم إرسال الإشعار إلى ${result.recipients} مستلم`);
+              close();
+              loadAll();
+            } catch (err) {
+              showToast(err.message, 'error');
+            }
+          });
+        },
       });
     });
 
