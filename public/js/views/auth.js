@@ -43,7 +43,7 @@ export function renderAuthView(container, onAuthSuccess) {
               }
               <div class="form-group">
                 <label class="form-label" for="auth-email">البريد الإلكتروني</label>
-                <input id="auth-email" class="form-control" type="email" dir="ltr" style="text-align:right" placeholder="teacher@halaqa.app" required />
+                <input id="auth-email" class="form-control" type="email" dir="ltr" style="text-align:right" placeholder="name@example.com" required />
               </div>
               <div class="form-group">
                 <label class="form-label" for="auth-password">كلمة المرور</label>
@@ -54,28 +54,6 @@ export function renderAuthView(container, onAuthSuccess) {
                 ${mode === 'login' ? 'دخول إلى المنصة' : 'إنشاء الحساب والبدء'}
               </button>
             </form>
-
-            ${
-              mode === 'login'
-                ? `
-                <div class="demo-divider">أو جرّب المنصة مباشرة بحساب تجريبي</div>
-                <div class="demo-roles">
-                  <button type="button" class="demo-role-btn" data-demo-email="teacher@halaqa.app">
-                    المعلم
-                    <span>إدارة شاملة</span>
-                  </button>
-                  <button type="button" class="demo-role-btn" data-demo-email="student@halaqa.app">
-                    الطالب
-                    <span>متابعة الحفظ</span>
-                  </button>
-                  <button type="button" class="demo-role-btn" data-demo-email="parent@halaqa.app">
-                    ولي الأمر
-                    <span>متابعة الأبناء</span>
-                  </button>
-                </div>
-              `
-                : ''
-            }
           </div>
         </div>
 
@@ -126,13 +104,6 @@ export function renderAuthView(container, onAuthSuccess) {
         const role = container.querySelector('#auth-role').value;
         performAuth({ name, email, password, role }, '/auth/register');
       }
-    });
-
-    container.querySelectorAll('[data-demo-email]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const email = btn.dataset.demoEmail;
-        performAuth({ email, password: '123456' }, '/auth/login');
-      });
     });
   }
 

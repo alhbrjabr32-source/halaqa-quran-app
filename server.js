@@ -1,13 +1,7 @@
 const express = require('express');
 const path = require('path');
-const { seedDatabase } = require('./src/seed');
+require('./src/db'); // Initialize empty SQLite schema on first launch
 const apiRoutes = require('./src/routes');
-
-// Initialize & seed SQLite database on first launch
-const seeded = seedDatabase();
-if (seeded) {
-  console.log('✓ تم تهيئة قاعدة البيانات SQLite وإضافة البيانات التجريبية بنجاح.');
-}
 
 const app = express();
 const PORT = process.env.PORT || 3000;

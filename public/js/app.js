@@ -9,7 +9,6 @@ import { renderRecitationView } from './views/recitation.js';
 import { renderPlansView } from './views/plans.js';
 import { renderExamsView } from './views/exams.js';
 import { renderReportsView } from './views/reports.js';
-import { renderMushafView } from './views/mushaf.js';
 import { renderMessagesView } from './views/messages.js';
 
 const appEl = document.getElementById('app');
@@ -28,9 +27,8 @@ const NAV_ITEMS = [
   { id: 'exams', label: 'الاختبارات', icon: 'clipboard', section: 'التنظيم الأكاديمي' },
   { id: 'circles', label: 'الحلقات', icon: 'layers', section: 'التنظيم الأكاديمي' },
   { id: 'students', label: 'الطلاب', icon: 'users', section: 'التنظيم الأكاديمي' },
-  { id: 'reports', label: 'التقارير والشهادات', icon: 'barChart', section: 'الإنجاز والمصاحبة' },
-  { id: 'mushaf', label: 'المصحف والأذكار', icon: 'moon', section: 'الإنجاز والمصاحبة' },
-  { id: 'messages', label: 'الإشعارات والرسائل', icon: 'message', section: 'الإنجاز والمصاحبة' },
+  { id: 'reports', label: 'التقارير والشهادات', icon: 'barChart', section: 'الإنجاز والمتابعة' },
+  { id: 'messages', label: 'الإشعارات والرسائل', icon: 'message', section: 'الإنجاز والمتابعة' },
 ];
 
 function getNavLabel(item) {
@@ -151,7 +149,7 @@ function renderShell() {
           { id: 'dashboard', label: 'الرئيسية', icon: 'home' },
           { id: 'recitation', label: 'التسميع', icon: 'bookOpen' },
           { id: 'attendance', label: 'الحضور', icon: 'checkSquare' },
-          { id: 'mushaf', label: 'المصحف', icon: 'moon' },
+          { id: 'plans', label: 'الخطط', icon: 'target' },
           { id: 'reports', label: 'التقارير', icon: 'barChart' },
         ]
           .map(
@@ -221,8 +219,6 @@ async function navigate(route, extra = {}) {
     navigate,
     updateBadges,
     initialTab: routeExtra.initialTab,
-    preselectSurah: routeExtra.preselectSurah,
-    openRecitationForSurah: (surahId) => navigate('recitation', { preselectSurah: surahId }),
   };
 
   try {
@@ -250,9 +246,6 @@ async function navigate(route, extra = {}) {
         break;
       case 'reports':
         await renderReportsView(viewRoot, ctx);
-        break;
-      case 'mushaf':
-        await renderMushafView(viewRoot, ctx);
         break;
       case 'messages':
         await renderMessagesView(viewRoot, ctx);

@@ -12,7 +12,7 @@ import {
 import { SURAHS } from '../surahs-data.js';
 
 export async function renderRecitationView(container, ctx) {
-  const { user, preselectSurah } = ctx;
+  const { user } = ctx;
   const isTeacher = user.role === 'teacher';
   const [students, circles] = await Promise.all([api.get('/students'), api.get('/circles')]);
 
@@ -256,7 +256,4 @@ export async function renderRecitationView(container, ctx) {
   });
 
   await loadList();
-  if (preselectSurah && isTeacher) {
-    openLogModal(preselectSurah);
-  }
 }

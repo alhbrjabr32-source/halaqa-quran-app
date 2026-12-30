@@ -125,8 +125,8 @@ export async function renderDashboardView(container, ctx) {
             <button type="button" class="btn btn-secondary" data-nav="attendance">${icons.checkSquare} رصد الحضور</button>
           `
             : `
-            <button type="button" class="btn btn-gold" data-nav="mushaf">${icons.moon} المصحف والأذكار</button>
-            <button type="button" class="btn btn-secondary" data-nav="plans">${icons.target} خطة الحفظ</button>
+            <button type="button" class="btn btn-gold" data-nav="plans">${icons.target} خطة الحفظ</button>
+            <button type="button" class="btn btn-secondary" data-nav="exams">${icons.clipboard} الاختبارات</button>
           `
         }
       </div>
