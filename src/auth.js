@@ -49,7 +49,7 @@ function requireAuth(req, res, next) {
   }
   const row = db
     .prepare(
-      `SELECT u.id, u.name, u.email, u.role, u.phone, s.expires_at
+      `SELECT u.id, u.name, u.email, u.role, u.phone, u.is_admin, s.expires_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token = ?`
@@ -69,6 +69,7 @@ function requireAuth(req, res, next) {
     email: row.email,
     role: row.role,
     phone: row.phone,
+    is_admin: row.is_admin,
   };
   req.token = token;
   next();

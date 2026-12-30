@@ -1,6 +1,7 @@
 const express = require('express');
 const path = require('path');
 require('./src/db'); // Initialize empty SQLite schema on first launch
+const { startScheduler } = require('./src/notifications');
 const apiRoutes = require('./src/routes');
 
 const app = express();
@@ -26,5 +27,6 @@ app.get('*', (_req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
+  startScheduler();
   console.log(`🕌 تطبيق حلقة القرآن الكريم يعمل الآن على المنفذ ${PORT}`);
 });

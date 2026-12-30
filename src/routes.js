@@ -1,5 +1,6 @@
 const express = require('express');
-const { db, createNotification } = require('./db');
+const { db } = require('./db');
+const notifications = require('./notifications');
 const {
   hashPassword,
   verifyPassword,
@@ -10,6 +11,7 @@ const {
 } = require('./auth');
 
 const router = express.Router();
+router.use(require('./notification-routes'));
 
 function getToday() {
   return new Date().toISOString().slice(0, 10);
@@ -52,15 +54,6 @@ function inClause(ids) {
   return { sql: `(${ids.map(() => '?').join(',')})`, params: ids };
 }
 
-function notifyStudentAndParent(studentId, title, body, category) {
-  const student = db
-    .prepare(`SELECT user_id, parent_id FROM students WHERE id = ?`)
-    .get(studentId);
-  if (!student) return;
-  if (student.user_id) createNotification(student.user_id, title, body, category);
-  if (student.parent_id) createNotification(student.parent_id, title, body, category);
-}
-
 // ==========================================
 // AUTH ROUTES
 // ==========================================
@@ -86,6 +79,7 @@ router.post('/auth/login', (req, res) => {
       email: user.email,
       role: user.role,
       phone: user.phone,
+      is_admin: user.is_admin,
     },
   });
 });
@@ -99,6 +93,11 @@ router.post('/auth/register', (req, res) => {
     return res.status(400).json({ error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل' });
   }
   const validRole = ['teacher', 'student', 'parent'].includes(role) ? role : 'student';
+  // حساب المعلم يرى بيانات جميع الطلاب، فبعد الحساب الأول (الإدارة) تنشئه الإدارة فقط.
+  const hasTeacher = !!db.prepare(`SELECT 1 FROM users WHERE role = 'teacher'`).get();
+  if (validRole === 'teacher' && hasTeacher) {
+    return res.status(403).json({ error: 'حسابات المعلمين تنشئها الإدارة' });
+  }
   const cleanEmail = String(email).trim().toLowerCase();
   const exists = db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(cleanEmail);
   if (exists) {
@@ -110,6 +109,7 @@ router.post('/auth/register', (req, res) => {
     )
     .run(String(name).trim(), cleanEmail, hashPassword(password), validRole, phone || '');
   const userId = Number(result.lastInsertRowid);
+  if (validRole === 'teacher') db.prepare(`UPDATE users SET is_admin = 1 WHERE id = ?`).run(userId);
 
   // If registering as a student, automatically create a student profile in the first circle if available
   if (validRole === 'student') {
@@ -120,19 +120,22 @@ router.post('/auth/register', (req, res) => {
     ).run(userId, firstCircle ? firstCircle.id : null, String(name).trim(), phone || '', getToday());
   }
 
-  createNotification(
+  notifications.notify({
     userId,
-    'أهلاً بك في حلقة القرآن الكريم',
-    'تم إنشاء حسابك بنجاح، نسأل الله لك التوفيق والبركة في رحلتك مع كتاب الله.',
-    'general'
-  );
+    title: 'أهلاً بك في حلقة القرآن الكريم',
+    body: 'تم إنشاء حسابك بنجاح، نسأل الله لك التوفيق والبركة في رحلتك مع كتاب الله.',
+  });
 
   const { token, expiresAt } = createSession(userId);
   return res.status(201).json({
     token,
     expiresAt,
-    user: { id: userId, name: String(name).trim(), email: cleanEmail, role: validRole, phone: phone || '' },
+    user: { id: userId, name: String(name).trim(), email: cleanEmail, role: validRole, phone: phone || '', is_admin: validRole === 'teacher' ? 1 : 0 },
   });
+});
+
+router.get('/auth/setup', (_req, res) => {
+  res.json({ teacherExists: !!db.prepare(`SELECT 1 FROM users WHERE role = 'teacher'`).get() });
 });
 
 router.post('/auth/logout', requireAuth, (req, res) => {
@@ -141,9 +144,7 @@ router.post('/auth/logout', requireAuth, (req, res) => {
 });
 
 router.get('/auth/me', requireAuth, (req, res) => {
-  const unreadNotifications = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0`)
-    .get(req.user.id).cnt;
+  const unreadNotifications = notifications.unreadCount(req.user.id);
   const unreadMessages = db
     .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE recipient_id = ? AND is_read = 0`)
     .get(req.user.id).cnt;
@@ -255,9 +256,7 @@ router.get('/dashboard', requireAuth, (req, res) => {
     )
     .all(...idsParams);
 
-  const unreadNotifications = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0`)
-    .get(req.user.id).cnt;
+  const unreadNotifications = notifications.unreadCount(req.user.id);
   const unreadMessages = db
     .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE recipient_id = ? AND is_read = 0`)
     .get(req.user.id).cnt;
@@ -366,6 +365,27 @@ router.get('/parents', requireAuth, requireRole('teacher'), (req, res) => {
   res.json(rows);
 });
 
+router.get('/student-accounts', requireAuth, requireRole('teacher'), (_req, res) => {
+  res.json(db.prepare(`SELECT id, name, email FROM users WHERE role = 'student' ORDER BY name ASC`).all());
+});
+
+// الحساب يتبع ملفاً واحداً؛ والملف الفارغ الذي أُنشئ تلقائياً عند التسجيل يُحذف.
+function linkStudentAccount(studentId, userId) {
+  if (userId && !db.prepare(`SELECT 1 FROM users WHERE id = ? AND role = 'student'`).get(userId)) return;
+  if (userId) {
+    db.prepare(
+      `DELETE FROM students WHERE user_id = ? AND id != ? AND parent_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.student_id = students.id)
+         AND NOT EXISTS (SELECT 1 FROM recitations r WHERE r.student_id = students.id)
+         AND NOT EXISTS (SELECT 1 FROM plans p WHERE p.student_id = students.id)
+         AND NOT EXISTS (SELECT 1 FROM exam_results e WHERE e.student_id = students.id)
+         AND NOT EXISTS (SELECT 1 FROM certificates c WHERE c.student_id = students.id)`
+    ).run(userId, studentId);
+    db.prepare(`UPDATE students SET user_id = NULL WHERE user_id = ? AND id != ?`).run(userId, studentId);
+  }
+  db.prepare(`UPDATE students SET user_id = ? WHERE id = ?`).run(userId, studentId);
+}
+
 router.get('/contacts', requireAuth, (req, res) => {
   if (req.user.role === 'teacher') {
     const parents = db
@@ -455,10 +475,10 @@ router.get('/students/:id', requireAuth, (req, res) => {
       `SELECT er.*, e.title, e.scope, e.exam_date, e.max_score
        FROM exam_results er
        JOIN exams e ON e.id = er.exam_id
-       WHERE er.student_id = ?
+       WHERE er.student_id = ? AND (er.approved = 1 OR ? = 'teacher')
        ORDER BY e.exam_date DESC`
     )
-    .all(studentId);
+    .all(studentId, req.user.role);
 
   res.json({ student, recitations, attendance, plans, certificates, examResults });
 });
@@ -499,6 +519,7 @@ router.post('/students', requireAuth, requireRole('teacher'), (req, res) => {
       notes || '',
       getToday()
     );
+  if (req.body.user_id) linkStudentAccount(Number(result.lastInsertRowid), Number(req.body.user_id));
   const created = db
     .prepare(`SELECT s.*, c.name AS circle_name FROM students s LEFT JOIN circles c ON c.id = s.circle_id WHERE s.id = ?`)
     .get(Number(result.lastInsertRowid));
@@ -530,7 +551,10 @@ router.put('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
     b.notes ?? existing.notes,
     req.params.id
   );
-  res.json(db.prepare(`SELECT * FROM students WHERE id = ?`).get(req.params.id));
+  if (b.user_id !== undefined) linkStudentAccount(existing.id, b.user_id ? Number(b.user_id) : null);
+  const updated = db.prepare(`SELECT * FROM students WHERE id = ?`).get(existing.id);
+  notifications.studentUpdated(existing, updated);
+  res.json(updated);
 });
 
 router.delete('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
@@ -602,13 +626,10 @@ router.post('/attendance/bulk', requireAuth, requireRole('teacher'), (req, res) 
     const cid = rec.circle_id || student.circle_id;
     if (!cid) return;
     upsert.run(cid, student.id, targetDate, rec.status, rec.note || '', req.user.id);
+    notifications.attendanceRecorded(student.id, targetDate, rec.status, rec.note || '');
 
     if (rec.status === 'present') {
       db.prepare(`UPDATE students SET points = points + 2 WHERE id = ?`).run(student.id);
-    } else if (rec.status === 'absent' || rec.status === 'late') {
-      const notifTitle = rec.status === 'absent' ? 'تنبيه غياب طالب' : 'تنبيه تأخر طالب';
-      const notifBody = `سُجِّل الطالب ${student.full_name} بحالة (${statusLabels[rec.status]}) بتاريخ ${targetDate}${rec.note ? ` — ${rec.note}` : ''}.`;
-      if (student.parent_id) createNotification(student.parent_id, notifTitle, notifBody, 'attendance');
     }
   });
 
@@ -695,7 +716,15 @@ router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
     mistakes_count,
     hesitations_count,
     notes,
+    completion,
   } = req.body || {};
+  if (completion === 'none') {
+    const missed = db.prepare(`SELECT id FROM students WHERE id = ?`).get(Number(student_id));
+    if (!missed) return res.status(404).json({ error: 'الطالب غير موجود' });
+    const kind = String(type || '').startsWith('revision') ? 'revision' : 'hifz';
+    const notified = notifications.recitationMissed(missed.id, date || getToday(), kind);
+    return res.status(201).json({ missed: true, notified });
+  }
   if (!student_id || !surah_name || !ayah_from || !ayah_to) {
     return res.status(400).json({ error: 'يرجى تحديد الطالب والسورة ونطاق الآيات' });
   }
@@ -711,8 +740,8 @@ router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
     .prepare(
       `INSERT INTO recitations (
         student_id, circle_id, date, type, surah_number, surah_name,
-        ayah_from, ayah_to, grade, score, mistakes_count, hesitations_count, notes, recorded_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ayah_from, ayah_to, grade, score, mistakes_count, hesitations_count, notes, recorded_by, completion
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       student.id,
@@ -728,7 +757,8 @@ router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
       Number(mistakes_count) || 0,
       Number(hesitations_count) || 0,
       notes || '',
-      req.user.id
+      req.user.id,
+      validType === 'tilawah' ? null : completion === 'partial' ? 'partial' : 'complete'
     );
 
   // Update student progress & award points
@@ -741,24 +771,7 @@ router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
     db.prepare(`UPDATE students SET points = points + ? WHERE id = ?`).run(earned, student.id);
   }
 
-  const typeLabels = {
-    hifz: 'حفظ جديد',
-    revision_near: 'مراجعة قريبة',
-    revision_far: 'مراجعة بعيدة',
-    tilawah: 'تلاوة',
-  };
-  const gradeLabels = {
-    excellent: 'ممتاز',
-    very_good: 'جيد جداً',
-    good: 'جيد',
-    needs_review: 'يحتاج إعادة',
-  };
-  notifyStudentAndParent(
-    student.id,
-    `تم تسجيل ${typeLabels[validType]} لـ ${student.full_name}`,
-    `${surah_name} (${ayah_from}-${ayah_to}) بتقدير ${gradeLabels[validGrade]} (${score ?? 95}%).`,
-    'recitation'
-  );
+  notifications.recitationRecorded(db.prepare(`SELECT * FROM recitations WHERE id = ?`).get(Number(result.lastInsertRowid)));
 
   const created = db
     .prepare(
@@ -772,7 +785,9 @@ router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
 });
 
 router.delete('/recitations/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  const existing = db.prepare(`SELECT * FROM recitations WHERE id = ?`).get(req.params.id);
   db.prepare(`DELETE FROM recitations WHERE id = ?`).run(req.params.id);
+  if (existing) notifications.recitationDeleted(existing);
   res.json({ ok: true });
 });
 
@@ -823,26 +838,17 @@ router.post('/plans', requireAuth, requireRole('teacher'), (req, res) => {
       notes || '',
       req.user.id
     );
-  notifyStudentAndParent(
-    Number(student_id),
-    'خطة حفظ جديدة',
-    `تمت إضافة خطة "${title}" (${surah_from} إلى ${surah_to}) — ${daily_target}.`,
-    'plan'
-  );
+  notifications.planCreated(db.prepare(`SELECT * FROM plans WHERE id = ?`).get(Number(result.lastInsertRowid)));
   const created = db
     .prepare(`SELECT p.*, s.full_name AS student_name FROM plans p JOIN students s ON s.id = p.student_id WHERE p.id = ?`)
     .get(Number(result.lastInsertRowid));
   res.status(201).json(created);
 });
 
-router.put('/plans/:id', requireAuth, (req, res) => {
+router.put('/plans/:id', requireAuth, requireRole('teacher'), (req, res) => {
   const existing = db.prepare(`SELECT * FROM plans WHERE id = ?`).get(req.params.id);
   if (!existing) return res.status(404).json({ error: 'الخطة غير موجودة' });
 
-  const allowed = getAccessibleStudentIds(req.user);
-  if (!allowed.includes(existing.student_id)) {
-    return res.status(403).json({ error: 'غير مصرح بتعديل هذه الخطة' });
-  }
   const b = req.body || {};
   const pct =
     b.progress_percent !== undefined ? Math.min(100, Math.max(0, Number(b.progress_percent))) : existing.progress_percent;
@@ -861,11 +867,14 @@ router.put('/plans/:id', requireAuth, (req, res) => {
     b.end_date ?? existing.end_date,
     req.params.id
   );
-  res.json(db.prepare(`SELECT * FROM plans WHERE id = ?`).get(req.params.id));
+  const updated = db.prepare(`SELECT * FROM plans WHERE id = ?`).get(req.params.id);
+  notifications.planProgressed(updated, existing.progress_percent);
+  res.json(updated);
 });
 
 router.delete('/plans/:id', requireAuth, requireRole('teacher'), (req, res) => {
   db.prepare(`DELETE FROM plans WHERE id = ?`).run(req.params.id);
+  notifications.removeByRef(`plan:${Number(req.params.id)}`);
   res.json({ ok: true });
 });
 
@@ -921,7 +930,9 @@ router.post('/schedule-plans', requireAuth, requireRole('teacher'), (req, res) =
   const result = db
     .prepare(`INSERT INTO schedule_plans (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
     .run(...Object.values(plan));
-  res.status(201).json({ id: Number(result.lastInsertRowid), ...plan });
+  const created = { id: Number(result.lastInsertRowid), ...plan };
+  notifications.schedulePlanSaved(created);
+  res.status(201).json(created);
 });
 
 router.put('/schedule-plans/:id', requireAuth, requireRole('teacher'), (req, res) => {
@@ -934,11 +945,13 @@ router.put('/schedule-plans/:id', requireAuth, requireRole('teacher'), (req, res
     ...Object.values(plan),
     existing.id
   );
+  notifications.schedulePlanSaved({ id: existing.id, ...plan }, existing);
   res.json({ id: existing.id, ...plan });
 });
 
 router.delete('/schedule-plans/:id', requireAuth, requireRole('teacher'), (req, res) => {
   db.prepare(`DELETE FROM schedule_plans WHERE id = ?`).run(req.params.id);
+  notifications.removeByRef(`sched:${Number(req.params.id)}`);
   res.json({ ok: true });
 });
 
@@ -963,6 +976,7 @@ router.get('/exams', requireAuth, (req, res) => {
      FROM exam_results er
      JOIN students s ON s.id = er.student_id
      WHERE er.exam_id = ? AND er.student_id IN ${idsSql}
+       ${req.user.role === 'teacher' ? '' : 'AND er.approved = 1'}
      ORDER BY er.score DESC`
   );
   const enriched = exams.map((exam) => ({
@@ -993,20 +1007,9 @@ router.post('/exams', requireAuth, requireRole('teacher'), (req, res) => {
       req.user.id
     );
 
-  // Notify students/parents in circle
-  const targetStudents = circle_id
-    ? db.prepare(`SELECT id FROM students WHERE circle_id = ?`).all(Number(circle_id))
-    : db.prepare(`SELECT id FROM students`).all();
-  targetStudents.forEach((s) =>
-    notifyStudentAndParent(
-      s.id,
-      `موعد اختبار جديد: ${title}`,
-      `النطاق: ${scope} — التاريخ: ${exam_date} الساعة ${exam_time || '4:30 م'}.`,
-      'exam'
-    )
-  );
-
-  res.status(201).json(db.prepare(`SELECT * FROM exams WHERE id = ?`).get(Number(result.lastInsertRowid)));
+  const created = db.prepare(`SELECT * FROM exams WHERE id = ?`).get(Number(result.lastInsertRowid));
+  notifications.examScheduled(created);
+  res.status(201).json(created);
 });
 
 router.post('/exams/:id/results', requireAuth, requireRole('teacher'), (req, res) => {
@@ -1023,30 +1026,33 @@ router.post('/exams/:id/results', requireAuth, requireRole('teacher'), (req, res
   }
   const numScore = marks.reduce((sum, m) => sum + m, 0);
   const grade = scoreToGradeLabel(numScore, EXAM_TOTAL);
+  // النتيجة لا تظهر للطالب وولي أمره ولا تُشعرهما إلا بعد اعتماد المعلم.
+  const approved = req.body.approved === true || req.body.approved === 'true' ? 1 : 0;
+  const previous = db.prepare(`SELECT approved FROM exam_results WHERE exam_id = ? AND student_id = ?`).get(examId, Number(student_id));
   db.prepare(
-    `INSERT INTO exam_results (exam_id, student_id, score, grade, feedback, hifz, tilawah, ahkam, discipline)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO exam_results (exam_id, student_id, score, grade, feedback, hifz, tilawah, ahkam, discipline, approved)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(exam_id, student_id) DO UPDATE SET
        score = excluded.score, grade = excluded.grade, feedback = excluded.feedback,
        hifz = excluded.hifz, tilawah = excluded.tilawah, ahkam = excluded.ahkam,
-       discipline = excluded.discipline, recorded_at = datetime('now')`
-  ).run(examId, Number(student_id), numScore, grade, feedback || '', ...marks);
+       discipline = excluded.discipline, approved = excluded.approved, recorded_at = datetime('now')`
+  ).run(examId, Number(student_id), numScore, grade, feedback || '', ...marks, approved);
 
   db.prepare(`UPDATE exams SET status = 'completed' WHERE id = ?`).run(examId);
-  if (numScore >= EXAM_TOTAL * 0.85) {
-    db.prepare(`UPDATE students SET points = points + 20 WHERE id = ?`).run(Number(student_id));
+  if (approved) {
+    if (numScore >= EXAM_TOTAL * 0.85 && !previous?.approved) {
+      db.prepare(`UPDATE students SET points = points + 20 WHERE id = ?`).run(Number(student_id));
+    }
+    notifications.resultApproved(exam, db.prepare(`SELECT * FROM exam_results WHERE exam_id = ? AND student_id = ?`).get(examId, Number(student_id)));
+  } else {
+    notifications.removeByKey(`result:${examId}:${Number(student_id)}`);
   }
-  notifyStudentAndParent(
-    Number(student_id),
-    `صدرت نتيجة ${exam.title}`,
-    `المجموع: ${numScore} من ${EXAM_TOTAL} (${grade})${feedback ? ` — ${feedback}` : ''}.`,
-    'exam'
-  );
   res.json({ ok: true, grade, total: numScore });
 });
 
 router.delete('/exams/:id', requireAuth, requireRole('teacher'), (req, res) => {
   db.prepare(`DELETE FROM exams WHERE id = ?`).run(req.params.id);
+  notifications.removeByRef(`exam:${Number(req.params.id)}`);
   res.json({ ok: true });
 });
 
@@ -1098,12 +1104,7 @@ router.post('/certificates', requireAuth, requireRole('teacher'), (req, res) => 
     );
   db.prepare(`UPDATE students SET points = points + 25 WHERE id = ?`).run(student.id);
 
-  notifyStudentAndParent(
-    student.id,
-    'شهادة تقدير جديدة! 🏅',
-    `حصل ${student.full_name} على "${title}".`,
-    'certificate'
-  );
+  notifications.certificateIssued(db.prepare(`SELECT * FROM certificates WHERE id = ?`).get(Number(result.lastInsertRowid)));
 
   const created = db
     .prepare(`SELECT cert.*, s.full_name AS student_name FROM certificates cert JOIN students s ON s.id = cert.student_id WHERE cert.id = ?`)
@@ -1113,6 +1114,7 @@ router.post('/certificates', requireAuth, requireRole('teacher'), (req, res) => 
 
 router.delete('/certificates/:id', requireAuth, requireRole('teacher'), (req, res) => {
   db.prepare(`DELETE FROM certificates WHERE id = ?`).run(req.params.id);
+  notifications.removeByRef(`cert:${Number(req.params.id)}`);
   res.json({ ok: true });
 });
 
@@ -1222,7 +1224,7 @@ function monthlyRow(student, month) {
               ROUND(AVG(r.ahkam), 1) AS ahkam, ROUND(AVG(r.discipline), 1) AS discipline,
               ROUND(AVG(CASE WHEN r.hifz IS NULL AND e.max_score > 0 THEN 100.0 * r.score / e.max_score END)) AS legacy
        FROM exam_results r JOIN exams e ON e.id = r.exam_id
-       WHERE r.student_id = ? AND e.exam_date BETWEEN ? AND ?`
+       WHERE r.student_id = ? AND r.approved = 1 AND e.exam_date BETWEEN ? AND ?`
     )
     .get(student.id, from, to);
   const mark = (v) => (v === null ? '' : String(v));
@@ -1316,6 +1318,29 @@ router.put('/monthly-report', requireAuth, requireRole('teacher'), (req, res) =>
   res.json({ ok: true });
 });
 
+// إصدار التقرير: تُحفظ لكل طالب نسخة تخصّه وحده ويُشعَر ولي أمره.
+router.post('/monthly-report/issue', requireAuth, requireRole('teacher'), (req, res) => {
+  const { circle_id, month } = req.body || {};
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(month))) return res.status(400).json({ error: 'الشهر غير صحيح' });
+  const students = db.prepare(`SELECT id, full_name, parent_id FROM students WHERE circle_id = ?`).all(Number(circle_id));
+  if (!students.length) return res.status(404).json({ error: 'لا يوجد طلاب في هذه الحلقة' });
+  const row = db.prepare(`SELECT data FROM monthly_reports WHERE circle_id = ? AND month = ?`).get(Number(circle_id), month);
+  const saved = row ? JSON.parse(row.data) : {};
+  students.forEach((student) => {
+    const { values } = monthlyRow(student, month);
+    Object.keys(values).forEach((key) => {
+      values[key] = saved[`s${student.id}.${key}`] ?? values[key];
+    });
+    db.prepare(
+      `INSERT INTO issued_reports (student_id, month, data) VALUES (?, ?, ?)
+       ON CONFLICT(student_id, month) DO UPDATE SET data = excluded.data, issued_at = datetime('now')`
+    ).run(student.id, month, JSON.stringify(values));
+    notifications.removeByRef(`report:${student.id}:${month}`);
+    notifications.reportIssued(student.id, month);
+  });
+  res.json({ ok: true, parents: students.filter((s) => s.parent_id).length });
+});
+
 // ==========================================
 // MESSAGES (التواصل مع ولي الأمر)
 // ==========================================
@@ -1345,6 +1370,12 @@ router.post('/messages', requireAuth, (req, res) => {
   }
   const recipient = db.prepare(`SELECT id, name FROM users WHERE id = ?`).get(Number(recipient_id));
   if (!recipient) return res.status(404).json({ error: 'المستلم غير موجود' });
+  if (req.user.role !== 'teacher' && !db.prepare(`SELECT 1 FROM users WHERE id = ? AND role = 'teacher'`).get(recipient.id)) {
+    return res.status(403).json({ error: 'يمكنك مراسلة المعلمين فقط' });
+  }
+  if (student_id && !getAccessibleStudentIds(req.user).includes(Number(student_id))) {
+    return res.status(403).json({ error: 'غير مصرح بالإشارة إلى هذا الطالب' });
+  }
 
   const result = db
     .prepare(
@@ -1357,12 +1388,11 @@ router.post('/messages', requireAuth, (req, res) => {
       String(subject || 'رسالة جديدة').trim(),
       String(body).trim()
     );
-  createNotification(
-    recipient.id,
-    `رسالة جديدة من ${req.user.name}`,
-    String(body).trim().slice(0, 120),
-    'message'
-  );
+  notifications.notify({
+    userId: recipient.id,
+    title: `رسالة جديدة من ${req.user.name}`,
+    body: String(body).trim().slice(0, 120),
+  });
   const created = db
     .prepare(
       `SELECT m.*, su.name AS sender_name, su.role AS sender_role, ru.name AS recipient_name, s.full_name AS student_name
@@ -1378,30 +1408,6 @@ router.post('/messages', requireAuth, (req, res) => {
 
 router.post('/messages/:id/read', requireAuth, (req, res) => {
   db.prepare(`UPDATE messages SET is_read = 1 WHERE id = ? AND recipient_id = ?`).run(
-    req.params.id,
-    req.user.id
-  );
-  res.json({ ok: true });
-});
-
-// ==========================================
-// NOTIFICATIONS (الإشعارات)
-// ==========================================
-
-router.get('/notifications', requireAuth, (req, res) => {
-  const rows = db
-    .prepare(`SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 50`)
-    .all(req.user.id);
-  res.json(rows);
-});
-
-router.post('/notifications/read-all', requireAuth, (req, res) => {
-  db.prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ?`).run(req.user.id);
-  res.json({ ok: true });
-});
-
-router.post('/notifications/:id/read', requireAuth, (req, res) => {
-  db.prepare(`UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`).run(
     req.params.id,
     req.user.id
   );
