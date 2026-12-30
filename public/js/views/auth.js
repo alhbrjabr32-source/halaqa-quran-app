@@ -12,7 +12,7 @@ export function renderAuthView(container, onAuthSuccess) {
             <div class="brand-mark">
               <div class="brand-logo">${icons.logo}</div>
               <div>
-                <div class="brand-title">مِحراب</div>
+                <div class="brand-title">متابعة الحلقة النموذجية</div>
                 <div class="brand-subtitle">نظام إدارة حلقات القرآن الكريم</div>
               </div>
             </div>
