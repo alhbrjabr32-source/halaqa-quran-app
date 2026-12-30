@@ -1,0 +1,16 @@
+{
+  "name": "halaqa-quran-app",
+  "version": "1.0.0",
+  "description": "تطبيق حلقة القرآن الكريم — إدارة الحلقات والحضور والتسميع وخطط الحفظ والاختبارات والشهادات",
+  "main": "server.js",
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning server.js",
+    "dev": "node --no-warnings=ExperimentalWarning server.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}

@@ -1,0 +1,1205 @@
+const express = require('express');
+const { db, createNotification } = require('./db');
+const {
+  hashPassword,
+  verifyPassword,
+  createSession,
+  deleteSession,
+  requireAuth,
+  requireRole,
+} = require('./auth');
+
+const router = express.Router();
+
+function getToday() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function scoreToGradeLabel(score, maxScore = 100) {
+  const pct = maxScore > 0 ? (score / maxScore) * 100 : 0;
+  if (pct >= 90) return 'ممتاز';
+  if (pct >= 80) return 'جيد جداً';
+  if (pct >= 70) return 'جيد';
+  if (pct >= 60) return 'مقبول';
+  return 'يحتاج مراجعة';
+}
+
+function getAccessibleStudentIds(user) {
+  if (user.role === 'teacher') {
+    return db.prepare(`SELECT id FROM students`).all().map((r) => r.id);
+  }
+  if (user.role === 'student') {
+    return db
+      .prepare(`SELECT id FROM students WHERE user_id = ?`)
+      .all(user.id)
+      .map((r) => r.id);
+  }
+  if (user.role === 'parent') {
+    return db
+      .prepare(`SELECT id FROM students WHERE parent_id = ?`)
+      .all(user.id)
+      .map((r) => r.id);
+  }
+  return [];
+}
+
+function inClause(ids) {
+  if (!ids.length) return { sql: '(-1)', params: [] };
+  return { sql: `(${ids.map(() => '?').join(',')})`, params: ids };
+}
+
+function notifyStudentAndParent(studentId, title, body, category) {
+  const student = db
+    .prepare(`SELECT user_id, parent_id FROM students WHERE id = ?`)
+    .get(studentId);
+  if (!student) return;
+  if (student.user_id) createNotification(student.user_id, title, body, category);
+  if (student.parent_id) createNotification(student.parent_id, title, body, category);
+}
+
+// ==========================================
+// AUTH ROUTES
+// ==========================================
+
+router.post('/auth/login', (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) {
+    return res.status(400).json({ error: 'يرجى إدخال البريد الإلكتروني وكلمة المرور' });
+  }
+  const user = db
+    .prepare(`SELECT * FROM users WHERE LOWER(email) = LOWER(?)`)
+    .get(String(email).trim());
+  if (!user || !verifyPassword(password, user.password_hash)) {
+    return res.status(401).json({ error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة' });
+  }
+  const { token, expiresAt } = createSession(user.id);
+  return res.json({
+    token,
+    expiresAt,
+    user: {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      phone: user.phone,
+    },
+  });
+});
+
+router.post('/auth/register', (req, res) => {
+  const { name, email, password, role, phone } = req.body || {};
+  if (!name || !email || !password) {
+    return res.status(400).json({ error: 'يرجى تعبئة الاسم والبريد الإلكتروني وكلمة المرور' });
+  }
+  if (String(password).length < 6) {
+    return res.status(400).json({ error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل' });
+  }
+  const validRole = ['teacher', 'student', 'parent'].includes(role) ? role : 'student';
+  const cleanEmail = String(email).trim().toLowerCase();
+  const exists = db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(cleanEmail);
+  if (exists) {
+    return res.status(409).json({ error: 'هذا البريد الإلكتروني مسجل مسبقًا' });
+  }
+  const result = db
+    .prepare(
+      `INSERT INTO users (name, email, password_hash, role, phone) VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(String(name).trim(), cleanEmail, hashPassword(password), validRole, phone || '');
+  const userId = Number(result.lastInsertRowid);
+
+  // If registering as a student, automatically create a student profile in the first circle if available
+  if (validRole === 'student') {
+    const firstCircle = db.prepare(`SELECT id FROM circles ORDER BY id ASC LIMIT 1`).get();
+    db.prepare(
+      `INSERT INTO students (user_id, circle_id, full_name, level, guardian_phone, current_surah, current_ayah, joined_at)
+       VALUES (?, ?, ?, 'مبتدئ', ?, 'سورة الفاتحة', 1, ?)`
+    ).run(userId, firstCircle ? firstCircle.id : null, String(name).trim(), phone || '', getToday());
+  }
+
+  createNotification(
+    userId,
+    'أهلاً بك في حلقة القرآن الكريم',
+    'تم إنشاء حسابك بنجاح، نسأل الله لك التوفيق والبركة في رحلتك مع كتاب الله.',
+    'general'
+  );
+
+  const { token, expiresAt } = createSession(userId);
+  return res.status(201).json({
+    token,
+    expiresAt,
+    user: { id: userId, name: String(name).trim(), email: cleanEmail, role: validRole, phone: phone || '' },
+  });
+});
+
+router.post('/auth/logout', requireAuth, (req, res) => {
+  deleteSession(req.token);
+  res.json({ ok: true });
+});
+
+router.get('/auth/me', requireAuth, (req, res) => {
+  const unreadNotifications = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0`)
+    .get(req.user.id).cnt;
+  const unreadMessages = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE recipient_id = ? AND is_read = 0`)
+    .get(req.user.id).cnt;
+  res.json({
+    user: req.user,
+    unreadNotifications,
+    unreadMessages,
+  });
+});
+
+// ==========================================
+// DASHBOARD
+// ==========================================
+
+router.get('/dashboard', requireAuth, (req, res) => {
+  const today = getToday();
+  const ids = getAccessibleStudentIds(req.user);
+  const { sql: idsSql, params: idsParams } = inClause(ids);
+
+  const studentCount = ids.length;
+  const circleCount =
+    req.user.role === 'teacher'
+      ? db.prepare(`SELECT COUNT(*) AS cnt FROM circles`).get().cnt
+      : db
+          .prepare(`SELECT COUNT(DISTINCT circle_id) AS cnt FROM students WHERE id IN ${idsSql} AND circle_id IS NOT NULL`)
+          .get(...idsParams).cnt;
+
+  const attendanceTodayRows = db
+    .prepare(
+      `SELECT status, COUNT(*) AS cnt FROM attendance WHERE date = ? AND student_id IN ${idsSql} GROUP BY status`
+    )
+    .all(today, ...idsParams);
+  const attendanceToday = { present: 0, absent: 0, late: 0, excused: 0 };
+  attendanceTodayRows.forEach((r) => {
+    attendanceToday[r.status] = r.cnt;
+  });
+
+  const attendanceStats = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN status IN ('present', 'late') THEN 1 ELSE 0 END) AS attended
+       FROM attendance
+       WHERE student_id IN ${idsSql}`
+    )
+    .get(...idsParams);
+  const attendanceRate =
+    attendanceStats.total > 0 ? Math.round((attendanceStats.attended / attendanceStats.total) * 100) : 0;
+
+  const recitationStats = db
+    .prepare(
+      `SELECT COUNT(*) AS total, AVG(score) AS avg_score
+       FROM recitations
+       WHERE student_id IN ${idsSql}`
+    )
+    .get(...idsParams);
+
+  const upcomingExams = db
+    .prepare(
+      `SELECT e.*, c.name AS circle_name
+       FROM exams e
+       LEFT JOIN circles c ON c.id = e.circle_id
+       WHERE e.status = 'scheduled' AND e.exam_date >= ?
+       ORDER BY e.exam_date ASC
+       LIMIT 4`
+    )
+    .all(today);
+
+  const recentRecitations = db
+    .prepare(
+      `SELECT r.*, s.full_name AS student_name, c.name AS circle_name
+       FROM recitations r
+       JOIN students s ON s.id = r.student_id
+       LEFT JOIN circles c ON c.id = r.circle_id
+       WHERE r.student_id IN ${idsSql}
+       ORDER BY r.date DESC, r.id DESC
+       LIMIT 6`
+    )
+    .all(...idsParams);
+
+  const activePlans = db
+    .prepare(
+      `SELECT p.*, s.full_name AS student_name
+       FROM plans p
+       JOIN students s ON s.id = p.student_id
+       WHERE p.student_id IN ${idsSql} AND p.status = 'active'
+       ORDER BY p.progress_percent DESC
+       LIMIT 5`
+    )
+    .all(...idsParams);
+
+  const studentsSummary = db
+    .prepare(
+      `SELECT s.*, c.name AS circle_name
+       FROM students s
+       LEFT JOIN circles c ON c.id = s.circle_id
+       WHERE s.id IN ${idsSql}
+       ORDER BY s.points DESC`
+    )
+    .all(...idsParams);
+
+  const recentCertificates = db
+    .prepare(
+      `SELECT cert.*, s.full_name AS student_name
+       FROM certificates cert
+       JOIN students s ON s.id = cert.student_id
+       WHERE cert.student_id IN ${idsSql}
+       ORDER BY cert.issued_date DESC, cert.id DESC
+       LIMIT 3`
+    )
+    .all(...idsParams);
+
+  const unreadNotifications = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0`)
+    .get(req.user.id).cnt;
+  const unreadMessages = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE recipient_id = ? AND is_read = 0`)
+    .get(req.user.id).cnt;
+
+  res.json({
+    today,
+    role: req.user.role,
+    kpis: {
+      studentCount,
+      circleCount,
+      attendanceRate,
+      attendanceToday,
+      recitationCount: recitationStats.total || 0,
+      avgScore: recitationStats.avg_score ? Math.round(recitationStats.avg_score) : 0,
+      activePlanCount: activePlans.length,
+      upcomingExamCount: upcomingExams.length,
+      certificateCount: recentCertificates.length,
+      totalCertificates: db
+        .prepare(`SELECT COUNT(*) AS cnt FROM certificates WHERE student_id IN ${idsSql}`)
+        .get(...idsParams).cnt,
+    },
+    upcomingExams,
+    recentRecitations,
+    activePlans,
+    studentsSummary,
+    recentCertificates,
+    unreadNotifications,
+    unreadMessages,
+  });
+});
+
+// ==========================================
+// CIRCLES (الحلقات)
+// ==========================================
+
+router.get('/circles', requireAuth, (req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT c.*, u.name AS teacher_name,
+              (SELECT COUNT(*) FROM students s WHERE s.circle_id = c.id) AS student_count,
+              (SELECT ROUND(AVG(r.score)) FROM recitations r WHERE r.circle_id = c.id) AS avg_score
+       FROM circles c
+       LEFT JOIN users u ON u.id = c.teacher_id
+       ORDER BY c.id ASC`
+    )
+    .all();
+  res.json(rows);
+});
+
+router.post('/circles', requireAuth, requireRole('teacher'), (req, res) => {
+  const { name, level, schedule_days, schedule_time, room, description } = req.body || {};
+  if (!name) return res.status(400).json({ error: 'اسم الحلقة مطلوب' });
+  const result = db
+    .prepare(
+      `INSERT INTO circles (name, level, teacher_id, schedule_days, schedule_time, room, description)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      String(name).trim(),
+      level || 'متوسط',
+      req.user.id,
+      schedule_days || 'الأحد، الثلاثاء، الخميس',
+      schedule_time || 'بعد العصر',
+      room || 'القاعة الرئيسية',
+      description || ''
+    );
+  const created = db.prepare(`SELECT * FROM circles WHERE id = ?`).get(Number(result.lastInsertRowid));
+  res.status(201).json(created);
+});
+
+router.put('/circles/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  const { name, level, schedule_days, schedule_time, room, description } = req.body || {};
+  const existing = db.prepare(`SELECT * FROM circles WHERE id = ?`).get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'الحلقة غير موجودة' });
+  db.prepare(
+    `UPDATE circles
+     SET name = ?, level = ?, schedule_days = ?, schedule_time = ?, room = ?, description = ?
+     WHERE id = ?`
+  ).run(
+    name ?? existing.name,
+    level ?? existing.level,
+    schedule_days ?? existing.schedule_days,
+    schedule_time ?? existing.schedule_time,
+    room ?? existing.room,
+    description ?? existing.description,
+    req.params.id
+  );
+  res.json(db.prepare(`SELECT * FROM circles WHERE id = ?`).get(req.params.id));
+});
+
+router.delete('/circles/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  const existing = db.prepare(`SELECT id FROM circles WHERE id = ?`).get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'الحلقة غير موجودة' });
+  db.prepare(`DELETE FROM circles WHERE id = ?`).run(req.params.id);
+  res.json({ ok: true });
+});
+
+// ==========================================
+// PARENTS / CONTACTS LIST
+// ==========================================
+
+router.get('/parents', requireAuth, requireRole('teacher'), (req, res) => {
+  const rows = db
+    .prepare(`SELECT id, name, email, phone FROM users WHERE role = 'parent' ORDER BY name ASC`)
+    .all();
+  res.json(rows);
+});
+
+router.get('/contacts', requireAuth, (req, res) => {
+  if (req.user.role === 'teacher') {
+    const parents = db
+      .prepare(`SELECT id, name, email, role, phone FROM users WHERE role = 'parent' ORDER BY name ASC`)
+      .all();
+    return res.json(parents);
+  }
+  const teachers = db
+    .prepare(`SELECT id, name, email, role, phone FROM users WHERE role = 'teacher' ORDER BY name ASC`)
+    .all();
+  res.json(teachers);
+});
+
+// ==========================================
+// STUDENTS (الطلاب)
+// ==========================================
+
+router.get('/students', requireAuth, (req, res) => {
+  const ids = getAccessibleStudentIds(req.user);
+  const { sql: idsSql, params: idsParams } = inClause(ids);
+  const { circle_id, level, q } = req.query;
+
+  let where = `s.id IN ${idsSql}`;
+  const params = [...idsParams];
+  if (circle_id) {
+    where += ` AND s.circle_id = ?`;
+    params.push(Number(circle_id));
+  }
+  if (level) {
+    where += ` AND s.level = ?`;
+    params.push(level);
+  }
+  if (q) {
+    where += ` AND (s.full_name LIKE ? OR s.guardian_name LIKE ? OR s.current_surah LIKE ?)`;
+    const term = `%${String(q).trim()}%`;
+    params.push(term, term, term);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT s.*, c.name AS circle_name, u.name AS parent_account_name,
+              (SELECT COUNT(*) FROM recitations r WHERE r.student_id = s.id) AS recitation_count,
+              (SELECT ROUND(AVG(r.score)) FROM recitations r WHERE r.student_id = s.id) AS avg_score,
+              (SELECT COUNT(*) FROM attendance a WHERE a.student_id = s.id AND a.status IN ('present', 'late')) AS attended_days,
+              (SELECT COUNT(*) FROM attendance a WHERE a.student_id = s.id) AS total_days
+       FROM students s
+       LEFT JOIN circles c ON c.id = s.circle_id
+       LEFT JOIN users u ON u.id = s.parent_id
+       WHERE ${where}
+       ORDER BY s.points DESC, s.full_name ASC`
+    )
+    .all(...params);
+
+  res.json(rows);
+});
+
+router.get('/students/:id', requireAuth, (req, res) => {
+  const studentId = Number(req.params.id);
+  const allowed = getAccessibleStudentIds(req.user);
+  if (!allowed.includes(studentId)) {
+    return res.status(403).json({ error: 'غير مصرح بعرض بيانات هذا الطالب' });
+  }
+  const student = db
+    .prepare(
+      `SELECT s.*, c.name AS circle_name, c.schedule_days, c.schedule_time
+       FROM students s
+       LEFT JOIN circles c ON c.id = s.circle_id
+       WHERE s.id = ?`
+    )
+    .get(studentId);
+  if (!student) return res.status(404).json({ error: 'الطالب غير موجود' });
+
+  const recitations = db
+    .prepare(`SELECT * FROM recitations WHERE student_id = ? ORDER BY date DESC, id DESC LIMIT 20`)
+    .all(studentId);
+  const attendance = db
+    .prepare(`SELECT * FROM attendance WHERE student_id = ? ORDER BY date DESC LIMIT 20`)
+    .all(studentId);
+  const plans = db
+    .prepare(`SELECT * FROM plans WHERE student_id = ? ORDER BY status ASC, id DESC`)
+    .all(studentId);
+  const certificates = db
+    .prepare(`SELECT * FROM certificates WHERE student_id = ? ORDER BY issued_date DESC`)
+    .all(studentId);
+  const examResults = db
+    .prepare(
+      `SELECT er.*, e.title, e.scope, e.exam_date, e.max_score
+       FROM exam_results er
+       JOIN exams e ON e.id = er.exam_id
+       WHERE er.student_id = ?
+       ORDER BY e.exam_date DESC`
+    )
+    .all(studentId);
+
+  res.json({ student, recitations, attendance, plans, certificates, examResults });
+});
+
+router.post('/students', requireAuth, requireRole('teacher'), (req, res) => {
+  const {
+    full_name,
+    age,
+    level,
+    circle_id,
+    parent_id,
+    guardian_name,
+    guardian_phone,
+    total_juz_memorized,
+    current_surah,
+    current_ayah,
+    notes,
+  } = req.body || {};
+  if (!full_name) return res.status(400).json({ error: 'اسم الطالب مطلوب' });
+  const result = db
+    .prepare(
+      `INSERT INTO students (
+        full_name, age, level, circle_id, parent_id, guardian_name, guardian_phone,
+        total_juz_memorized, current_surah, current_ayah, notes, joined_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      String(full_name).trim(),
+      Number(age) || 12,
+      level || 'مبتدئ',
+      circle_id ? Number(circle_id) : null,
+      parent_id ? Number(parent_id) : null,
+      guardian_name || '',
+      guardian_phone || '',
+      Number(total_juz_memorized) || 0,
+      current_surah || 'سورة الفاتحة',
+      Number(current_ayah) || 1,
+      notes || '',
+      getToday()
+    );
+  const created = db
+    .prepare(`SELECT s.*, c.name AS circle_name FROM students s LEFT JOIN circles c ON c.id = s.circle_id WHERE s.id = ?`)
+    .get(Number(result.lastInsertRowid));
+  res.status(201).json(created);
+});
+
+router.put('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  const existing = db.prepare(`SELECT * FROM students WHERE id = ?`).get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'الطالب غير موجود' });
+  const b = req.body || {};
+  db.prepare(
+    `UPDATE students
+     SET full_name = ?, age = ?, level = ?, circle_id = ?, parent_id = ?,
+         guardian_name = ?, guardian_phone = ?, total_juz_memorized = ?,
+         current_surah = ?, current_ayah = ?, points = ?, notes = ?
+     WHERE id = ?`
+  ).run(
+    b.full_name ?? existing.full_name,
+    b.age !== undefined ? Number(b.age) : existing.age,
+    b.level ?? existing.level,
+    b.circle_id !== undefined ? (b.circle_id ? Number(b.circle_id) : null) : existing.circle_id,
+    b.parent_id !== undefined ? (b.parent_id ? Number(b.parent_id) : null) : existing.parent_id,
+    b.guardian_name ?? existing.guardian_name,
+    b.guardian_phone ?? existing.guardian_phone,
+    b.total_juz_memorized !== undefined ? Number(b.total_juz_memorized) : existing.total_juz_memorized,
+    b.current_surah ?? existing.current_surah,
+    b.current_ayah !== undefined ? Number(b.current_ayah) : existing.current_ayah,
+    b.points !== undefined ? Number(b.points) : existing.points,
+    b.notes ?? existing.notes,
+    req.params.id
+  );
+  res.json(db.prepare(`SELECT * FROM students WHERE id = ?`).get(req.params.id));
+});
+
+router.delete('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  const existing = db.prepare(`SELECT id FROM students WHERE id = ?`).get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'الطالب غير موجود' });
+  db.prepare(`DELETE FROM students WHERE id = ?`).run(req.params.id);
+  res.json({ ok: true });
+});
+
+// ==========================================
+// ATTENDANCE (الحضور والغياب)
+// ==========================================
+
+router.get('/attendance', requireAuth, (req, res) => {
+  const date = req.query.date || getToday();
+  const circleId = req.query.circle_id ? Number(req.query.circle_id) : null;
+  const ids = getAccessibleStudentIds(req.user);
+  const { sql: idsSql, params: idsParams } = inClause(ids);
+
+  let where = `s.id IN ${idsSql}`;
+  const params = [date, ...idsParams];
+  if (circleId) {
+    where += ` AND s.circle_id = ?`;
+    params.push(circleId);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT s.id AS student_id, s.full_name, s.level, s.circle_id, c.name AS circle_name,
+              a.id AS attendance_id, a.status, a.note, COALESCE(a.date, ?) AS date
+       FROM students s
+       LEFT JOIN circles c ON c.id = s.circle_id
+       LEFT JOIN attendance a ON a.student_id = s.id AND a.date = ?
+       WHERE ${where}
+       ORDER BY c.id ASC, s.full_name ASC`
+    )
+    .all(date, date, ...params.slice(1));
+
+  res.json(rows);
+});
+
+router.post('/attendance/bulk', requireAuth, requireRole('teacher'), (req, res) => {
+  const { date, records } = req.body || {};
+  const targetDate = date || getToday();
+  if (!Array.isArray(records) || !records.length) {
+    return res.status(400).json({ error: 'لا توجد سجلات حضور لحفظها' });
+  }
+  const upsert = db.prepare(
+    `INSERT INTO attendance (circle_id, student_id, date, status, note, recorded_by)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(student_id, date) DO UPDATE SET
+       status = excluded.status,
+       note = excluded.note,
+       circle_id = excluded.circle_id,
+       recorded_by = excluded.recorded_by`
+  );
+
+  const statusLabels = {
+    present: 'حاضر',
+    absent: 'غائب',
+    late: 'متأخر',
+    excused: 'بعذر',
+  };
+
+  records.forEach((rec) => {
+    if (!rec.student_id || !statusLabels[rec.status]) return;
+    const student = db.prepare(`SELECT id, full_name, circle_id, parent_id, user_id FROM students WHERE id = ?`).get(rec.student_id);
+    if (!student) return;
+    const cid = rec.circle_id || student.circle_id;
+    if (!cid) return;
+    upsert.run(cid, student.id, targetDate, rec.status, rec.note || '', req.user.id);
+
+    if (rec.status === 'present') {
+      db.prepare(`UPDATE students SET points = points + 2 WHERE id = ?`).run(student.id);
+    } else if (rec.status === 'absent' || rec.status === 'late') {
+      const notifTitle = rec.status === 'absent' ? 'تنبيه غياب طالب' : 'تنبيه تأخر طالب';
+      const notifBody = `سُجِّل الطالب ${student.full_name} بحالة (${statusLabels[rec.status]}) بتاريخ ${targetDate}${rec.note ? ` — ${rec.note}` : ''}.`;
+      if (student.parent_id) createNotification(student.parent_id, notifTitle, notifBody, 'attendance');
+    }
+  });
+
+  res.json({ ok: true, count: records.length, date: targetDate });
+});
+
+router.get('/attendance/history', requireAuth, (req, res) => {
+  const ids = getAccessibleStudentIds(req.user);
+  const { sql: idsSql, params: idsParams } = inClause(ids);
+  const { student_id, circle_id } = req.query;
+  let where = `a.student_id IN ${idsSql}`;
+  const params = [...idsParams];
+  if (student_id) {
+    where += ` AND a.student_id = ?`;
+    params.push(Number(student_id));
+  }
+  if (circle_id) {
+    where += ` AND a.circle_id = ?`;
+    params.push(Number(circle_id));
+  }
+  const rows = db
+    .prepare(
+      `SELECT a.*, s.full_name AS student_name, c.name AS circle_name
+       FROM attendance a
+       JOIN students s ON s.id = a.student_id
+       LEFT JOIN circles c ON c.id = a.circle_id
+       WHERE ${where}
+       ORDER BY a.date DESC, a.id DESC
+       LIMIT 100`
+    )
+    .all(...params);
+  res.json(rows);
+});
+
+// ==========================================
+// RECITATIONS (التسميع والحفظ والمراجعة)
+// ==========================================
+
+router.get('/recitations', requireAuth, (req, res) => {
+  const ids = getAccessibleStudentIds(req.user);
+  const { sql: idsSql, params: idsParams } = inClause(ids);
+  const { student_id, circle_id, type } = req.query;
+
+  let where = `r.student_id IN ${idsSql}`;
+  const params = [...idsParams];
+  if (student_id) {
+    where += ` AND r.student_id = ?`;
+    params.push(Number(student_id));
+  }
+  if (circle_id) {
+    where += ` AND r.circle_id = ?`;
+    params.push(Number(circle_id));
+  }
+  if (type) {
+    where += ` AND r.type = ?`;
+    params.push(type);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT r.*, s.full_name AS student_name, c.name AS circle_name
+       FROM recitations r
+       JOIN students s ON s.id = r.student_id
+       LEFT JOIN circles c ON c.id = r.circle_id
+       WHERE ${where}
+       ORDER BY r.date DESC, r.id DESC
+       LIMIT 150`
+    )
+    .all(...params);
+  res.json(rows);
+});
+
+router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
+  const {
+    student_id,
+    date,
+    type,
+    surah_number,
+    surah_name,
+    ayah_from,
+    ayah_to,
+    grade,
+    score,
+    mistakes_count,
+    hesitations_count,
+    notes,
+  } = req.body || {};
+  if (!student_id || !surah_name || !ayah_from || !ayah_to) {
+    return res.status(400).json({ error: 'يرجى تحديد الطالب والسورة ونطاق الآيات' });
+  }
+  const student = db.prepare(`SELECT * FROM students WHERE id = ?`).get(Number(student_id));
+  if (!student) return res.status(404).json({ error: 'الطالب غير موجود' });
+
+  const gradePoints = { excellent: 15, very_good: 10, good: 6, needs_review: 2 };
+  const validGrade = gradePoints[grade] !== undefined ? grade : 'excellent';
+  const validType = ['hifz', 'revision_near', 'revision_far', 'tilawah'].includes(type) ? type : 'hifz';
+  const recDate = date || getToday();
+
+  const result = db
+    .prepare(
+      `INSERT INTO recitations (
+        student_id, circle_id, date, type, surah_number, surah_name,
+        ayah_from, ayah_to, grade, score, mistakes_count, hesitations_count, notes, recorded_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      student.id,
+      student.circle_id,
+      recDate,
+      validType,
+      Number(surah_number) || 1,
+      String(surah_name).trim(),
+      Number(ayah_from),
+      Number(ayah_to),
+      validGrade,
+      score !== undefined ? Number(score) : 95,
+      Number(mistakes_count) || 0,
+      Number(hesitations_count) || 0,
+      notes || '',
+      req.user.id
+    );
+
+  // Update student progress & award points
+  const earned = gradePoints[validGrade];
+  if (validType === 'hifz') {
+    db.prepare(
+      `UPDATE students SET current_surah = ?, current_ayah = ?, points = points + ? WHERE id = ?`
+    ).run(String(surah_name).trim(), Number(ayah_to), earned, student.id);
+  } else {
+    db.prepare(`UPDATE students SET points = points + ? WHERE id = ?`).run(earned, student.id);
+  }
+
+  const typeLabels = {
+    hifz: 'حفظ جديد',
+    revision_near: 'مراجعة قريبة',
+    revision_far: 'مراجعة بعيدة',
+    tilawah: 'تلاوة',
+  };
+  const gradeLabels = {
+    excellent: 'ممتاز',
+    very_good: 'جيد جداً',
+    good: 'جيد',
+    needs_review: 'يحتاج إعادة',
+  };
+  notifyStudentAndParent(
+    student.id,
+    `تم تسجيل ${typeLabels[validType]} لـ ${student.full_name}`,
+    `${surah_name} (${ayah_from}-${ayah_to}) بتقدير ${gradeLabels[validGrade]} (${score ?? 95}%).`,
+    'recitation'
+  );
+
+  const created = db
+    .prepare(
+      `SELECT r.*, s.full_name AS student_name, c.name AS circle_name
+       FROM recitations r JOIN students s ON s.id = r.student_id
+       LEFT JOIN circles c ON c.id = r.circle_id
+       WHERE r.id = ?`
+    )
+    .get(Number(result.lastInsertRowid));
+  res.status(201).json(created);
+});
+
+router.delete('/recitations/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  db.prepare(`DELETE FROM recitations WHERE id = ?`).run(req.params.id);
+  res.json({ ok: true });
+});
+
+// ==========================================
+// MEMORIZATION PLANS (خطط الحفظ)
+// ==========================================
+
+router.get('/plans', requireAuth, (req, res) => {
+  const ids = getAccessibleStudentIds(req.user);
+  const { sql: idsSql, params: idsParams } = inClause(ids);
+  const rows = db
+    .prepare(
+      `SELECT p.*, s.full_name AS student_name, c.name AS circle_name
+       FROM plans p
+       JOIN students s ON s.id = p.student_id
+       LEFT JOIN circles c ON c.id = s.circle_id
+       WHERE p.student_id IN ${idsSql}
+       ORDER BY CASE p.status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, p.id DESC`
+    )
+    .all(...idsParams);
+  res.json(rows);
+});
+
+router.post('/plans', requireAuth, requireRole('teacher'), (req, res) => {
+  const { student_id, title, type, surah_from, surah_to, daily_target, start_date, end_date, progress_percent, notes } =
+    req.body || {};
+  if (!student_id || !title || !surah_from || !surah_to || !daily_target) {
+    return res.status(400).json({ error: 'يرجى تعبئة بيانات الخطة الأساسية' });
+  }
+  const pct = Math.min(100, Math.max(0, Number(progress_percent) || 0));
+  const status = pct >= 100 ? 'completed' : 'active';
+  const result = db
+    .prepare(
+      `INSERT INTO plans (student_id, title, type, surah_from, surah_to, daily_target, start_date, end_date, progress_percent, status, notes, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      Number(student_id),
+      String(title).trim(),
+      ['hifz', 'revision', 'tilawah'].includes(type) ? type : 'hifz',
+      surah_from,
+      surah_to,
+      daily_target,
+      start_date || getToday(),
+      end_date || getToday(),
+      pct,
+      status,
+      notes || '',
+      req.user.id
+    );
+  notifyStudentAndParent(
+    Number(student_id),
+    'خطة حفظ جديدة',
+    `تمت إضافة خطة "${title}" (${surah_from} إلى ${surah_to}) — ${daily_target}.`,
+    'plan'
+  );
+  const created = db
+    .prepare(`SELECT p.*, s.full_name AS student_name FROM plans p JOIN students s ON s.id = p.student_id WHERE p.id = ?`)
+    .get(Number(result.lastInsertRowid));
+  res.status(201).json(created);
+});
+
+router.put('/plans/:id', requireAuth, (req, res) => {
+  const existing = db.prepare(`SELECT * FROM plans WHERE id = ?`).get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'الخطة غير موجودة' });
+
+  const allowed = getAccessibleStudentIds(req.user);
+  if (!allowed.includes(existing.student_id)) {
+    return res.status(403).json({ error: 'غير مصرح بتعديل هذه الخطة' });
+  }
+  const b = req.body || {};
+  const pct =
+    b.progress_percent !== undefined ? Math.min(100, Math.max(0, Number(b.progress_percent))) : existing.progress_percent;
+  const status = b.status ?? (pct >= 100 ? 'completed' : existing.status === 'completed' && pct < 100 ? 'active' : existing.status);
+
+  db.prepare(
+    `UPDATE plans
+     SET title = ?, daily_target = ?, progress_percent = ?, status = ?, notes = ?, end_date = ?
+     WHERE id = ?`
+  ).run(
+    b.title ?? existing.title,
+    b.daily_target ?? existing.daily_target,
+    pct,
+    status,
+    b.notes ?? existing.notes,
+    b.end_date ?? existing.end_date,
+    req.params.id
+  );
+  res.json(db.prepare(`SELECT * FROM plans WHERE id = ?`).get(req.params.id));
+});
+
+router.delete('/plans/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  db.prepare(`DELETE FROM plans WHERE id = ?`).run(req.params.id);
+  res.json({ ok: true });
+});
+
+// ==========================================
+// EXAMS (الاختبارات)
+// ==========================================
+
+router.get('/exams', requireAuth, (req, res) => {
+  const ids = getAccessibleStudentIds(req.user);
+  const { sql: idsSql, params: idsParams } = inClause(ids);
+  const exams = db
+    .prepare(
+      `SELECT e.*, c.name AS circle_name
+       FROM exams e
+       LEFT JOIN circles c ON c.id = e.circle_id
+       ORDER BY CASE e.status WHEN 'scheduled' THEN 0 ELSE 1 END, e.exam_date ASC`
+    )
+    .all();
+
+  const resultsStmt = db.prepare(
+    `SELECT er.*, s.full_name AS student_name
+     FROM exam_results er
+     JOIN students s ON s.id = er.student_id
+     WHERE er.exam_id = ? AND er.student_id IN ${idsSql}
+     ORDER BY er.score DESC`
+  );
+  const enriched = exams.map((exam) => ({
+    ...exam,
+    results: resultsStmt.all(exam.id, ...idsParams),
+  }));
+  res.json(enriched);
+});
+
+router.post('/exams', requireAuth, requireRole('teacher'), (req, res) => {
+  const { circle_id, title, scope, exam_date, exam_time, max_score, notes } = req.body || {};
+  if (!title || !scope || !exam_date) {
+    return res.status(400).json({ error: 'يرجى تعبئة عنوان الاختبار والنطاق والتاريخ' });
+  }
+  const result = db
+    .prepare(
+      `INSERT INTO exams (circle_id, title, scope, exam_date, exam_time, max_score, notes, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      circle_id ? Number(circle_id) : null,
+      String(title).trim(),
+      scope,
+      exam_date,
+      exam_time || '4:30 م',
+      Number(max_score) || 100,
+      notes || '',
+      req.user.id
+    );
+
+  // Notify students/parents in circle
+  const targetStudents = circle_id
+    ? db.prepare(`SELECT id FROM students WHERE circle_id = ?`).all(Number(circle_id))
+    : db.prepare(`SELECT id FROM students`).all();
+  targetStudents.forEach((s) =>
+    notifyStudentAndParent(
+      s.id,
+      `موعد اختبار جديد: ${title}`,
+      `النطاق: ${scope} — التاريخ: ${exam_date} الساعة ${exam_time || '4:30 م'}.`,
+      'exam'
+    )
+  );
+
+  res.status(201).json(db.prepare(`SELECT * FROM exams WHERE id = ?`).get(Number(result.lastInsertRowid)));
+});
+
+router.post('/exams/:id/results', requireAuth, requireRole('teacher'), (req, res) => {
+  const examId = Number(req.params.id);
+  const exam = db.prepare(`SELECT * FROM exams WHERE id = ?`).get(examId);
+  if (!exam) return res.status(404).json({ error: 'الاختبار غير موجود' });
+  const { student_id, score, feedback } = req.body || {};
+  if (!student_id || score === undefined) {
+    return res.status(400).json({ error: 'يرجى اختيار الطالب وإدخال الدرجة' });
+  }
+  const numScore = Number(score);
+  const grade = scoreToGradeLabel(numScore, exam.max_score);
+  db.prepare(
+    `INSERT INTO exam_results (exam_id, student_id, score, grade, feedback)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(exam_id, student_id) DO UPDATE SET
+       score = excluded.score, grade = excluded.grade, feedback = excluded.feedback, recorded_at = datetime('now')`
+  ).run(examId, Number(student_id), numScore, grade, feedback || '');
+
+  db.prepare(`UPDATE exams SET status = 'completed' WHERE id = ?`).run(examId);
+  if (numScore >= 85) {
+    db.prepare(`UPDATE students SET points = points + 20 WHERE id = ?`).run(Number(student_id));
+  }
+  notifyStudentAndParent(
+    Number(student_id),
+    `صدرت نتيجة ${exam.title}`,
+    `الدرجة: ${numScore} من ${exam.max_score} (${grade})${feedback ? ` — ${feedback}` : ''}.`,
+    'exam'
+  );
+  res.json({ ok: true, grade });
+});
+
+router.delete('/exams/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  db.prepare(`DELETE FROM exams WHERE id = ?`).run(req.params.id);
+  res.json({ ok: true });
+});
+
+// ==========================================
+// CERTIFICATES (شهادات التقدير)
+// ==========================================
+
+router.get('/certificates', requireAuth, (req, res) => {
+  const ids = getAccessibleStudentIds(req.user);
+  const { sql: idsSql, params: idsParams } = inClause(ids);
+  const rows = db
+    .prepare(
+      `SELECT cert.*, s.full_name AS student_name
+       FROM certificates cert
+       JOIN students s ON s.id = cert.student_id
+       WHERE cert.student_id IN ${idsSql}
+       ORDER BY cert.issued_date DESC, cert.id DESC`
+    )
+    .all(...idsParams);
+  res.json(rows);
+});
+
+router.post('/certificates', requireAuth, requireRole('teacher'), (req, res) => {
+  const { student_id, title, reason, surah_or_juz, issued_date } = req.body || {};
+  if (!student_id || !title || !reason) {
+    return res.status(400).json({ error: 'يرجى تحديد الطالب وعنوان الشهادة وسبب التكريم' });
+  }
+  const student = db
+    .prepare(
+      `SELECT s.*, c.name AS circle_name FROM students s LEFT JOIN circles c ON c.id = s.circle_id WHERE s.id = ?`
+    )
+    .get(Number(student_id));
+  if (!student) return res.status(404).json({ error: 'الطالب غير موجود' });
+
+  const result = db
+    .prepare(
+      `INSERT INTO certificates (student_id, title, reason, surah_or_juz, issued_date, issued_by, teacher_name, circle_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      student.id,
+      String(title).trim(),
+      String(reason).trim(),
+      surah_or_juz || `${student.total_juz_memorized} جزء`,
+      issued_date || getToday(),
+      req.user.id,
+      req.user.name,
+      student.circle_name || 'حلقة القرآن الكريم'
+    );
+  db.prepare(`UPDATE students SET points = points + 25 WHERE id = ?`).run(student.id);
+
+  notifyStudentAndParent(
+    student.id,
+    'شهادة تقدير جديدة! 🏅',
+    `حصل ${student.full_name} على "${title}".`,
+    'certificate'
+  );
+
+  const created = db
+    .prepare(`SELECT cert.*, s.full_name AS student_name FROM certificates cert JOIN students s ON s.id = cert.student_id WHERE cert.id = ?`)
+    .get(Number(result.lastInsertRowid));
+  res.status(201).json(created);
+});
+
+router.delete('/certificates/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  db.prepare(`DELETE FROM certificates WHERE id = ?`).run(req.params.id);
+  res.json({ ok: true });
+});
+
+// ==========================================
+// REPORTS & ANALYTICS (التقارير والإحصائيات)
+// ==========================================
+
+router.get('/reports/overview', requireAuth, (req, res) => {
+  const ids = getAccessibleStudentIds(req.user);
+  const { sql: idsSql, params: idsParams } = inClause(ids);
+
+  const attendanceByDay = db
+    .prepare(
+      `SELECT date,
+              SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) AS present,
+              SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END) AS late,
+              SUM(CASE WHEN status = 'excused' THEN 1 ELSE 0 END) AS excused,
+              SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) AS absent
+       FROM attendance
+       WHERE student_id IN ${idsSql}
+       GROUP BY date
+       ORDER BY date DESC
+       LIMIT 7`
+    )
+    .all(...idsParams)
+    .reverse();
+
+  const gradeDistribution = db
+    .prepare(
+      `SELECT grade, COUNT(*) AS cnt
+       FROM recitations
+       WHERE student_id IN ${idsSql}
+       GROUP BY grade`
+    )
+    .all(...idsParams);
+
+  const topStudents = db
+    .prepare(
+      `SELECT s.id, s.full_name, s.level, s.total_juz_memorized, s.points, s.current_surah, c.name AS circle_name,
+              (SELECT ROUND(AVG(r.score)) FROM recitations r WHERE r.student_id = s.id) AS avg_score,
+              (SELECT ROUND(100.0 * SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) / NULLIF(COUNT(*),0))
+               FROM attendance a WHERE a.student_id = s.id) AS attendance_rate
+       FROM students s
+       LEFT JOIN circles c ON c.id = s.circle_id
+       WHERE s.id IN ${idsSql}
+       ORDER BY s.points DESC, s.total_juz_memorized DESC
+       LIMIT 10`
+    )
+    .all(...idsParams);
+
+  const circlesPerformance = db
+    .prepare(
+      `SELECT c.id, c.name, c.level,
+              COUNT(DISTINCT s.id) AS student_count,
+              ROUND(AVG(s.total_juz_memorized), 1) AS avg_juz,
+              (SELECT ROUND(AVG(r.score)) FROM recitations r WHERE r.circle_id = c.id) AS avg_score,
+              (SELECT ROUND(100.0 * SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) / NULLIF(COUNT(*),0))
+               FROM attendance a WHERE a.circle_id = c.id) AS attendance_rate
+       FROM circles c
+       LEFT JOIN students s ON s.circle_id = c.id
+       GROUP BY c.id
+       ORDER BY c.id ASC`
+    )
+    .all();
+
+  const recitationByType = db
+    .prepare(
+      `SELECT type, COUNT(*) AS cnt FROM recitations WHERE student_id IN ${idsSql} GROUP BY type`
+    )
+    .all(...idsParams);
+
+  res.json({
+    attendanceByDay,
+    gradeDistribution,
+    topStudents,
+    circlesPerformance,
+    recitationByType,
+  });
+});
+
+// ==========================================
+// MESSAGES (التواصل مع ولي الأمر)
+// ==========================================
+
+router.get('/messages', requireAuth, (req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT m.*,
+              su.name AS sender_name, su.role AS sender_role,
+              ru.name AS recipient_name, ru.role AS recipient_role,
+              s.full_name AS student_name
+       FROM messages m
+       JOIN users su ON su.id = m.sender_id
+       JOIN users ru ON ru.id = m.recipient_id
+       LEFT JOIN students s ON s.id = m.student_id
+       WHERE m.sender_id = ? OR m.recipient_id = ?
+       ORDER BY m.created_at DESC, m.id DESC`
+    )
+    .all(req.user.id, req.user.id);
+  res.json(rows);
+});
+
+router.post('/messages', requireAuth, (req, res) => {
+  const { recipient_id, student_id, subject, body } = req.body || {};
+  if (!recipient_id || !body) {
+    return res.status(400).json({ error: 'يرجى تحديد المستلم وكتابة نص الرسالة' });
+  }
+  const recipient = db.prepare(`SELECT id, name FROM users WHERE id = ?`).get(Number(recipient_id));
+  if (!recipient) return res.status(404).json({ error: 'المستلم غير موجود' });
+
+  const result = db
+    .prepare(
+      `INSERT INTO messages (sender_id, recipient_id, student_id, subject, body) VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(
+      req.user.id,
+      recipient.id,
+      student_id ? Number(student_id) : null,
+      String(subject || 'رسالة جديدة').trim(),
+      String(body).trim()
+    );
+  createNotification(
+    recipient.id,
+    `رسالة جديدة من ${req.user.name}`,
+    String(body).trim().slice(0, 120),
+    'message'
+  );
+  const created = db
+    .prepare(
+      `SELECT m.*, su.name AS sender_name, su.role AS sender_role, ru.name AS recipient_name, s.full_name AS student_name
+       FROM messages m
+       JOIN users su ON su.id = m.sender_id
+       JOIN users ru ON ru.id = m.recipient_id
+       LEFT JOIN students s ON s.id = m.student_id
+       WHERE m.id = ?`
+    )
+    .get(Number(result.lastInsertRowid));
+  res.status(201).json(created);
+});
+
+router.post('/messages/:id/read', requireAuth, (req, res) => {
+  db.prepare(`UPDATE messages SET is_read = 1 WHERE id = ? AND recipient_id = ?`).run(
+    req.params.id,
+    req.user.id
+  );
+  res.json({ ok: true });
+});
+
+// ==========================================
+// NOTIFICATIONS (الإشعارات)
+// ==========================================
+
+router.get('/notifications', requireAuth, (req, res) => {
+  const rows = db
+    .prepare(`SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 50`)
+    .all(req.user.id);
+  res.json(rows);
+});
+
+router.post('/notifications/read-all', requireAuth, (req, res) => {
+  db.prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ?`).run(req.user.id);
+  res.json({ ok: true });
+});
+
+router.post('/notifications/:id/read', requireAuth, (req, res) => {
+  db.prepare(`UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`).run(
+    req.params.id,
+    req.user.id
+  );
+  res.json({ ok: true });
+});
+
+module.exports = router;
